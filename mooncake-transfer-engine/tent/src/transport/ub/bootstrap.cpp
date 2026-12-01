@@ -451,7 +451,7 @@ Status gateUbBootstrapForMode(UbBootstrapMode expected,
         return Status::NotImplemented(
             "RM bootstrap v2/v3 is not supported by the current RC runtime");
     }
-    if (expected == UbBootstrapMode::kPooledRm) {
+    if (expected == UbBootstrapMode::kRmPooled) {
         // Pooled RM only speaks protocol v3 with a pooled payload. Mixed
         // versions are explicitly unsupported and never upgraded silently.
         if (desc.protocol_version != 3) {

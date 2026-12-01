@@ -249,7 +249,7 @@ class Jetty : public OpaqueHandle {
     [[nodiscard]] virtual uint32_t uasid() const noexcept = 0;
 };
 
-// RM Legacy imported remote target. One handle represents one peer Jetty
+// Unpooled RM imported remote target. One handle represents one peer Jetty
 // imported into a local context; it is referenced explicitly by each RM WR
 // and is never bound to a local Jetty. Ownership follows the endpoint
 // incarnation: the owner may release the handle only after every WR that
@@ -302,7 +302,7 @@ struct JfcOptions {
     // Experimental send-only mode; not used by the probe path because UMDK
     // currently validates JFS/JFR mode through the shared JFR.
     bool send_only = false;
-    // RM Legacy: one of the two RM spellings normalized by
+    // Unpooled RM: one of the two RM spellings normalized by
     // isReliableMessage(). Never read directly to build the JFR. Defaults to
     // RC so the RC legacy baseline is byte-for-byte unchanged.
     uint16_t trans_mode = kUrmaTransportModeRc;
@@ -315,7 +315,7 @@ struct JettyOptions {
     uint8_t rnr_retry = 7;
     uint8_t error_timeout = 17;
     JettyTransportMode transport_mode{JettyTransportMode::kRc};
-    // RM Legacy: selects reliable-message semantics through
+    // Unpooled RM: selects reliable-message semantics through
     // isReliableMessage() and drives the CTP bind mask. Both are derived from
     // the trusted LocalSendProfile at install time and are never taken from
     // peer-supplied bootstrap fields. Defaults keep the RC legacy creation path
@@ -326,7 +326,8 @@ struct JettyOptions {
 
 // The options above carry the same "is this RM?" concept in two spellings.
 // transport_mode is the adapter-level spelling used by the probe path and by
-// rm_pool; trans_mode is the native URMA value used by RM Legacy. A caller is
+// the pooled RM runtime; trans_mode is the native URMA value used by the
+// unpooled RM runtime. A caller is
 // allowed to set only one of them, so every native decision (JFR/JFS mode,
 // min_rnr_timer, post gate) must be derived from this single predicate instead
 // of reading either field directly.
@@ -452,7 +453,7 @@ struct WorkRequest {
     LocalSegmentPtr local_segment;
     RemoteSegmentPtr remote_segment;
 
-    // RM Legacy: the explicit imported target for this WR. RM posts must set
+    // Unpooled RM: the explicit imported target for this WR. RM posts must set
     // it; RC posts must leave it null. The adapter never substitutes a bound
     // remote Jetty for a missing RM target.
     RemoteTargetPtr target;
@@ -613,14 +614,14 @@ class UrmaAdapter {
                                const JettyOptions& options,
                                JettyPtr& jetty) = 0;
     virtual Status deleteJetty(JettyPtr& jetty) = 0;
-    // RC-only connection operations. RM Legacy never calls bindJetty or
+    // RC-only connection operations. No RM form ever calls bindJetty or
     // unbindJetty: every RM WR carries its own explicit imported target.
     virtual Status bindJetty(const JettyPtr& jetty,
                              const RemoteJettyInfo& remote) = 0;
     virtual Status unbindJetty(const JettyPtr& jetty) = 0;
     virtual Status resetJetty(const JettyPtr& jetty) = 0;
 
-    // RM Legacy remote target import. The descriptor must be a validated
+    // Unpooled RM remote target import. The descriptor must be a validated
     // bootstrap v2 target (RM/JETTY/RTP profile); the adapter maps it onto
     // the native import call and never derives the target from a local bind.
     // unimportRemoteTarget follows the same retryable shared_ptr contract as
@@ -811,7 +812,7 @@ class UrmaAdapter {
         return outcome;
     }
 
-    // RM Legacy post with explicit acceptance classification. The default
+    // Unpooled RM post with explicit acceptance classification. The default
     // derives it from postDetailed(), so every adapter that implements only
     // post() keeps its exact behavior.
     virtual Status post(const JettyPtr& jetty,
@@ -836,8 +837,8 @@ class UrmaAdapter {
             // The adapter has no RM path at all: nothing was posted, but this
             // is a hard configuration error, not a business rejection.
             // Classifying it as Unknown keeps the record off the rollback+retry
-            // path and lets the fence settle it (rm_pool also rejects such a
-            // device at install, review minor).
+            // path and lets the fence settle it (the pooled RM runtime also
+            // rejects such a device at install, review minor).
             posted_count = 0;
             acceptance = PostAcceptance::kUnknown;
             return status;

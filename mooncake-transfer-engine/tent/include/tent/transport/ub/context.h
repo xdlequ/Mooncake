@@ -93,7 +93,7 @@ class UbContext final : public std::enable_shared_from_this<UbContext> {
     void setJettyOptions(JettyOptions options);
     [[nodiscard]] std::optional<JettyOptions> jettyOptions() const;
 
-    // Simple send-Jetty reuse (RM Legacy only). Null unless the transport
+    // Simple send-Jetty reuse (unpooled RM only). Null unless the transport
     // installed a pool for this context; endpoints fall back to per-incarnation
     // createJetty when absent, so RC behavior is unchanged.
     void attachJettyPool(std::shared_ptr<UbSendJettyPool> pool);
@@ -102,9 +102,9 @@ class UbContext final : public std::enable_shared_from_this<UbContext> {
         return jetty_pool_;
     }
 
-    // Pooled rm_pool data path (C06). Null unless the transport installed a
-    // per-attempt pool for this context; the legacy send path never touches
-    // it, so RC/RM-legacy behavior is unchanged while the rm_pool gate
+    // Pooled RM data path (C06). Null unless the transport installed a
+    // per-attempt pool for this context; the unpooled send path never touches
+    // it, so RC/unpooled-RM behavior is unchanged while the pooled RM gate
     // matrix remains fail-closed.
     void attachPooledSendPool(std::shared_ptr<SendJettyPool> pool);
     [[nodiscard]] std::shared_ptr<SendJettyPool> pooledSendPool() const {
@@ -113,7 +113,7 @@ class UbContext final : public std::enable_shared_from_this<UbContext> {
     }
 
     // Asynchronous drain chain owner of this context (design §3.1). Null unless
-    // the transport installed the rm_pool drain chain; the workers then deliver
+    // the transport installed the pooled RM drain chain; the workers then deliver
     // every token==0 entity marker to it before the legacy accounting.
     void attachDrainController(
         std::shared_ptr<JettyDrainController> controller);
@@ -136,7 +136,7 @@ class UbContext final : public std::enable_shared_from_this<UbContext> {
     // Receive-side shared target owner of this Context (C04 / C05.1). One
     // LocalPortTarget per configured port is referenced by every endpoint of
     // this Context instead of each endpoint creating its own native Jetty.
-    // Null unless the rm_pool install attached one; RM legacy and RC keep
+    // Null unless the pooled RM install attached one; unpooled RM and RC keep
     // their per-endpoint Jetty ownership.
     void attachLocalPortTargetRegistry(
         std::shared_ptr<UbLocalPortTargetRegistry> registry);
@@ -149,8 +149,8 @@ class UbContext final : public std::enable_shared_from_this<UbContext> {
     // Send-side shared import owner of this Context (C04 / v3). One native
     // import per ImportedTargetKey is referenced by every endpoint, business
     // attempt and probe; the entry is reclaimed only when it is retired and
-    // its last reference drops. Null unless the rm_pool install attached one;
-    // RM legacy keeps the classic ImportedTargetRegistry.
+    // its last reference drops. Null unless the pooled RM install attached
+    // one; unpooled RM keeps the classic ImportedTargetRegistry.
     void attachImportedTargetRegistry(
         std::shared_ptr<UbImportedTargetRegistry> registry);
     [[nodiscard]] std::shared_ptr<UbImportedTargetRegistry>
@@ -189,9 +189,9 @@ class UbContext final : public std::enable_shared_from_this<UbContext> {
     std::shared_ptr<SendJettyPool> pooled_send_pool_;
     std::shared_ptr<JettyDrainController> drain_controller_;
     std::shared_ptr<ImportedTargetRegistry> target_registry_;
-    // Receive-side shared target owner (C04 / C05.1); rm_pool installs only.
+    // Receive-side shared target owner (C04 / C05.1); pooled RM installs only.
     std::shared_ptr<UbLocalPortTargetRegistry> local_target_registry_;
-    // Send-side shared import owner (v3); rm_pool installs only.
+    // Send-side shared import owner (v3); pooled RM installs only.
     std::shared_ptr<UbImportedTargetRegistry> imported_target_registry_;
     mutable std::mutex lifecycle_mutex_;
     std::atomic<State> state_{State::kUninitialized};

@@ -178,7 +178,7 @@ Status UbContext::shutdownLocked() {
         }
         jetty_pool_->detach();
     }
-    // Drain the pooled rm_pool send pool (when attached) before the JFCs
+    // Drain the pooled RM send pool (when attached) before the JFCs
     // are closed. Idle members are deleted; quarantined members get one
     // deletion attempt and otherwise keep their budget and owner.
     if (pooled_send_pool_) {

@@ -237,72 +237,73 @@ Status ConfigHelper::loadFromEnv(Config& config) {
 
     // UB transport mode override for benchmarks: MC_URMA_TRANS_MODE
     // (case-insensitive). Accepted values:
-    //   rc        -> trans_mode=rc, runtime_profile=rc_legacy;
-    //   rm        -> trans_mode=rm; an RM-family runtime_profile already
-    //                chosen by the JSON config (rm_pool or rm_legacy,
-    //                including its pool tuning) is preserved, and only
-    //                RC-oriented configs default to rm_legacy;
-    //   rm_pool   -> trans_mode=rm, runtime_profile=rm_pool plus the gate
-    //                keys the pooled profile requires (jetty_pool.enable,
-    //                probe.enabled); the jetty_pool.force_disable brake is
-    //                left untouched and still wins;
-    //   rm_legacy -> trans_mode=rm, runtime_profile=rm_legacy; the dedicated
-    //                escape channel from rm_pool, which neutralizes the
-    //                pooled keys so a pooled JSON config can never conflict
-    //                with the escaped rm_legacy runtime.
-    // Applied after MC_TENT_CONF so the env var takes precedence over the
-    // trans_mode hardcoded in the JSON config; an unset or empty env keeps
-    // the JSON value. Invalid values fail fast here with a clear error
-    // instead of surfacing later as a confusing runtime-mode rejection deep
-    // inside install(). RM profiles are physical-only; when MC_TENT_CONF
-    // provides no device_identities, the UB transport auto-imports them
-    // from provider discovery at install time (explicit configuration still
-    // wins).
+    //   rc -> trans_mode=rc;
+    //   rm -> trans_mode=rm, physical_only=true; the jetty_pool/probe keys
+    //        already chosen by the JSON config keep their values, so a
+    //        pooled RM config stays pooled and an unpooled one does not.
+    // The historical rm_pool/rm_legacy spellings were removed together with
+    // the runtime_profile classification: pooling is now controlled by the
+    // independent transports/ub/jetty_pool/enable switch (JSON) or the
+    // MC_URMA_JETTY_POOL_ENABLE env var below. Applied after MC_TENT_CONF so
+    // the env var takes precedence over the trans_mode hardcoded in the JSON
+    // config; an unset or empty env keeps the JSON value. Invalid values fail
+    // fast here with a clear error instead of surfacing later as a confusing
+    // runtime-mode rejection deep inside install(). RM is physical-only; when
+    // MC_TENT_CONF provides no device_identities, the UB transport
+    // auto-imports them from provider discovery at install time (explicit
+    // configuration still wins).
     if (const char* trans_mode = std::getenv("MC_URMA_TRANS_MODE")) {
         if (*trans_mode != '\0') {
             std::string mode(trans_mode);
             std::transform(mode.begin(), mode.end(), mode.begin(),
                            [](unsigned char c) { return std::tolower(c); });
-            if (mode != "rc" && mode != "rm" && mode != "rm_legacy" &&
-                mode != "rm_pool") {
+            if (mode == "rm_pool" || mode == "rm_legacy") {
+                return Status::InvalidArgument(
+                    "MC_URMA_TRANS_MODE no longer accepts \"" + mode +
+                    "\": the runtime_profile classification was removed. "
+                    "Use \"rc\" or \"rm\" and control pooling with "
+                    "transports/ub/jetty_pool/enable or the "
+                    "MC_URMA_JETTY_POOL_ENABLE env var. Migration: rm_pool "
+                    "-> \"rm\" with MC_URMA_JETTY_POOL_ENABLE=true; "
+                    "rm_legacy -> \"rm\" with MC_URMA_JETTY_POOL_ENABLE=false");
+            }
+            if (mode != "rc" && mode != "rm") {
                 return Status::InvalidArgument(
                     "Invalid MC_URMA_TRANS_MODE \"" + std::string(trans_mode) +
-                    "\": expected \"rc\", \"rm\", \"rm_legacy\" or "
-                    "\"rm_pool\"");
+                    "\": expected \"rc\" or \"rm\"");
             }
             if (mode == "rc") {
                 config.setFromString("transports/ub/trans_mode", "rc");
-                config.setFromString("transports/ub/runtime_profile",
-                                     "rc_legacy");
             } else {
                 config.setFromString("transports/ub/trans_mode", "rm");
-                if (mode == "rm_pool") {
-                    config.setFromString("transports/ub/runtime_profile",
-                                         "rm_pool");
-                    config.set("transports/ub/jetty_pool/enable", true);
-                    config.set("transports/ub/probe/enabled", true);
-                } else if (mode == "rm_legacy") {
-                    config.setFromString("transports/ub/runtime_profile",
-                                         "rm_legacy");
-                    config.set("transports/ub/jetty_pool/enable", false);
-                    config.set("transports/ub/probe/enabled", false);
-                } else {
-                    // mode == "rm": keep the RM-family profile selected by
-                    // the JSON config; the default for RC-oriented configs
-                    // is rm_legacy. The rm branch never assigns rc_legacy.
-                    // The key is always materialized so downstream readers
-                    // see the effective profile even when the JSON omitted
-                    // it.
-                    const std::string profile = config.get(
-                        "transports/ub/runtime_profile", "rm_legacy");
-                    const std::string effective =
-                        (profile == "rm_legacy" || profile == "rm_pool")
-                            ? profile
-                            : "rm_legacy";
-                    config.setFromString("transports/ub/runtime_profile",
-                                         effective);
-                }
                 config.set("transports/ub/physical_only", true);
+            }
+        }
+    }
+
+    // Independent jetty-pool switch: MC_URMA_JETTY_POOL_ENABLE maps to
+    // transports/ub/jetty_pool/enable so a pod can flip pooling without
+    // editing MC_TENT_CONF. Applied after MC_URMA_TRANS_MODE so the pool
+    // toggle stays orthogonal to the transport mode; an unset or empty env
+    // keeps the JSON value or the built-in default. Pooling only takes
+    // effect under trans_mode=rm — the config gate rejects it under rc.
+    if (const char* pool_enable =
+            std::getenv("MC_URMA_JETTY_POOL_ENABLE")) {
+        if (*pool_enable != '\0') {
+            std::string value(pool_enable);
+            std::transform(value.begin(), value.end(), value.begin(),
+                           [](unsigned char c) { return std::tolower(c); });
+            if (value == "true" || value == "1" || value == "on" ||
+                value == "yes") {
+                config.set("transports/ub/jetty_pool/enable", true);
+            } else if (value == "false" || value == "0" || value == "off" ||
+                       value == "no") {
+                config.set("transports/ub/jetty_pool/enable", false);
+            } else {
+                return Status::InvalidArgument(
+                    "Invalid MC_URMA_JETTY_POOL_ENABLE \"" +
+                    std::string(pool_enable) +
+                    "\": expected true or false");
             }
         }
     }
@@ -374,9 +375,9 @@ Status ConfigHelper::loadFromEnv(Config& config) {
     setArrayConfig(config, "MC_TE_FILTERS_EXCLUDE", "topology/rdma_blacklist");
     // yuanhao-1113 mapped MC_URMA_BONDING_MODE/LEVEL and a second, uppercase
     // MC_URMA_TRANS_MODE here. This deployment has no bonding devices, and
-    // MC_URMA_TRANS_MODE is owned by the RM+CTP handler above (rc|rm|rm_legacy|
-    // rm_pool, lowercase) -- running both would let the last writer clobber the
-    // profile the first one resolved.
+    // MC_URMA_TRANS_MODE is owned by the RM+CTP handler above (rc|rm,
+    // lowercase) -- running both would let the last writer clobber the
+    // transport mode the first one resolved.
     // Classic TE custom topology file path. Maps into TENT config so the same
     // MC_CUSTOM_TOPO_JSON works under MC_USE_TENT. Inline
     // topology/priority_matrix in MC_TENT_CONF still takes precedence.

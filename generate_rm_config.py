@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
-"""Generate transfer-engine-rm_legacy.json from /sys/class/ubcore/.
+"""Generate transfer-engine-rm.json from /sys/class/ubcore/.
 
 Scans UB devices, reads each device's EID from sysfs, and fills the RM
-Legacy performance-test configuration template with the discovered
-identities. Run it on the Linux machine under test:
+performance-test configuration template with the discovered identities. Run
+it on the Linux machine under test:
 
-    python3 generate_rm_legacy_config.py                       # ./transfer-engine-rm_legacy.json
-    python3 generate_rm_legacy_config.py --output /tmp/rm.json
+    python3 generate_rm_config.py                       # ./transfer-engine-rm.json
+    python3 generate_rm_config.py --output /tmp/rm.json
+
+The generated config selects the RM transport (trans_mode=rm) with the
+jetty pool disabled (jetty_pool/enable=false), i.e. the unpooled RM runtime
+that doubles as the escape channel from pooling. Enable pooling by setting
+transports/ub/jetty_pool/enable to true (or the MC_URMA_JETTY_POOL_ENABLE
+env var) -- no separate transfer mode is needed.
 
 Exit codes: 0 on success; 1 when the UB-core sysfs tree or a device EID
 cannot be read (fix the environment or fill the template manually).
@@ -75,7 +81,7 @@ def read_transport_modes(device):
 
 
 def build_template():
-    """RM Legacy performance config; device lists are filled by main()."""
+    """Unpooled RM performance config; device lists are filled by main()."""
     return {
         "local_segment_name": "",
         "metadata_type": "p2p",
@@ -110,7 +116,6 @@ def build_template():
                 "endpoint_cooldown_ms": 30000,
                 "enable_bandwidth_estimation": True,
                 "enable_notifications": False,
-                "runtime_profile": "rm_legacy",
                 "trans_mode": "rm",
                 "physical_only": True,
                 "device_identities": [],
@@ -159,12 +164,12 @@ def build_template():
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Generate the RM Legacy transfer-engine.json from sysfs."
+        description="Generate the RM transfer-engine.json from sysfs."
     )
     parser.add_argument(
         "--output",
-        default="transfer-engine-rm_legacy.json",
-        help="output file path (default: ./transfer-engine-rm_legacy.json)",
+        default="transfer-engine-rm.json",
+        help="output file path (default: ./transfer-engine-rm.json)",
     )
     args = parser.parse_args()
 
@@ -206,12 +211,13 @@ def main():
 
     print(
         f"[write] {args.output}: {len(devices)} UB device(s) "
-        f"({', '.join(devices)}), runtime_profile=rm_legacy"
+        f"({', '.join(devices)}), trans_mode=rm, jetty_pool=off (unpooled RM)"
     )
     print(
         "[note] eid_index defaults to 0; adjust it if the device exposes "
         "multiple EID groups. Regenerate on EVERY node: each endpoint fills "
-        "in its own device identities."
+        "in its own device identities. Flip transports/ub/jetty_pool/enable "
+        "(or MC_URMA_JETTY_POOL_ENABLE) to run the pooled RM runtime."
     )
 
 

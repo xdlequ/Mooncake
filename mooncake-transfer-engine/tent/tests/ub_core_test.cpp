@@ -79,7 +79,6 @@ TEST(UbParamsTest, RuntimeDefaultsSelectRcLegacyWithPoolAndProbeOff) {
     Config config;
     UbParams params;
     ASSERT_TRUE(UbParams::FromConfig(config, params).ok());
-    EXPECT_EQ(params.runtime_profile, UbRuntimeProfile::kRcLegacy);
     EXPECT_EQ(params.trans_mode, UbTransportMode::kRc);
     EXPECT_FALSE(params.jetty_pool.enable);
     EXPECT_FALSE(params.jetty_pool.force_disable);
@@ -87,14 +86,25 @@ TEST(UbParamsTest, RuntimeDefaultsSelectRcLegacyWithPoolAndProbeOff) {
     EXPECT_FALSE(params.probe.enabled);
     EXPECT_TRUE(params.probe.stop_on_recovery);
 
-    UbRuntimeMode mode = UbRuntimeMode::kPooledRm;
+    // The removed runtime_profile key is rejected fail-closed with
+    // migration guidance, whatever its value.
+    Config stale;
+    UbParams stale_params;
+    stale.set("transports/ub/runtime_profile", "rc_legacy");
+    const auto rejected = UbParams::FromConfig(stale, stale_params);
+    EXPECT_TRUE(rejected.IsInvalidArgument());
+    EXPECT_NE(rejected.ToString().find("was removed"),
+              std::string::npos);
+    EXPECT_NE(rejected.ToString().find("jetty_pool/enable"),
+              std::string::npos);
+
+    UbRuntimeMode mode = UbRuntimeMode::kRmPooled;
     ASSERT_TRUE(resolveUbRuntimeMode(params, mode).ok());
     EXPECT_EQ(mode, UbRuntimeMode::kRcLegacy);
 }
 
-TEST(UbParamsTest, RmPoolDefaultsToOneSharedJfcAndPoller) {
+TEST(UbParamsTest, PooledRmDefaultsToOneSharedJfcAndPoller) {
     Config config;
-    config.set("transports/ub/runtime_profile", "rm_pool");
     config.set("transports/ub/trans_mode", "rm");
     config.set("transports/ub/jetty_pool/enable", true);
     UbParams params;
@@ -107,6 +117,13 @@ TEST(UbParamsTest, RmPoolDefaultsToOneSharedJfcAndPoller) {
     config.set("transports/ub/poller_count", 2);
     ASSERT_TRUE(UbParams::FromConfig(config, params).ok());
     EXPECT_EQ(params.jfc_per_context, 2U);
+    EXPECT_EQ(params.poller_count, 2U);
+
+    // Unpooled RM keeps the RC-oriented JFC/poller defaults.
+    Config rm_unpooled;
+    rm_unpooled.set("transports/ub/trans_mode", "rm");
+    ASSERT_TRUE(UbParams::FromConfig(rm_unpooled, params).ok());
+    EXPECT_EQ(params.jfc_per_context, 6U);
     EXPECT_EQ(params.poller_count, 2U);
 }
 
@@ -130,7 +147,6 @@ TEST(UbParamsTest, AutoImportEidCountIsPositiveAndConfigurable) {
 
 TEST(UbParamsTest, ParsesDormantPoolAndProbeKeysWithoutStartingResources) {
     Config config;
-    config.set("transports/ub/runtime_profile", "rm_pool");
     config.set("transports/ub/trans_mode", "rm");
     config.set("transports/ub/jetty_pool/enable", true);
     config.set("transports/ub/probe/enabled", true);
@@ -145,9 +161,8 @@ TEST(UbParamsTest, ParsesDormantPoolAndProbeKeysWithoutStartingResources) {
     UbParams params;
     const Status parsed = UbParams::FromConfig(config, params);
     ASSERT_TRUE(parsed.ok()) << parsed.ToString();
-    EXPECT_EQ(params.runtime_profile, UbRuntimeProfile::kRmPool);
     EXPECT_EQ(params.trans_mode, UbTransportMode::kRm);
-    EXPECT_TRUE(params.jetty_pool.enable);
+    EXPECT_TRUE(params.pooledSendPoolRequested());
     EXPECT_FALSE(params.jetty_pool.force_disable);
     EXPECT_TRUE(params.probe.enabled);
     EXPECT_EQ(params.probe.interval_ms, 300U);
@@ -329,10 +344,9 @@ TEST(UbNodeTargetQuotaTest, UnprovenDestructionAndQuarantineKeepTheSlot) {
 }
 
 TEST(UbParamsTest, RuntimeMatrixRejectsInconsistentOrUnsupportedModes) {
-    auto evaluate = [](UbRuntimeProfile profile, UbTransportMode mode,
-                       bool pool, bool probe, bool physical_only) {
+    auto evaluate = [](UbTransportMode mode, bool pool, bool probe,
+                       bool physical_only) {
         UbParams params;
-        params.runtime_profile = profile;
         params.trans_mode = mode;
         params.jetty_pool.enable = pool;
         params.probe.enabled = probe;
@@ -341,65 +355,53 @@ TEST(UbParamsTest, RuntimeMatrixRejectsInconsistentOrUnsupportedModes) {
         return resolveUbRuntimeMode(params, resolved);
     };
 
-    EXPECT_TRUE(evaluate(UbRuntimeProfile::kRcLegacy, UbTransportMode::kRm,
-                         false, false, false)
-                    .IsInvalidArgument());
-    EXPECT_TRUE(evaluate(UbRuntimeProfile::kRcLegacy, UbTransportMode::kRc,
-                         true, false, false)
+    // RC never accepts pooling or reuse.
+    EXPECT_TRUE(evaluate(UbTransportMode::kRc, true, false, false)
                     .IsInvalidArgument());
     // Probing is an independent decision: it does not select the runtime
     // mode and is valid on the RC baseline (v1.7 standalone probing).
-    EXPECT_TRUE(evaluate(UbRuntimeProfile::kRcLegacy, UbTransportMode::kRc,
-                         false, true, false)
-                    .ok());
+    EXPECT_TRUE(evaluate(UbTransportMode::kRc, false, true, false).ok());
+    EXPECT_TRUE(evaluate(UbTransportMode::kRc, false, false, false).ok());
 
-    EXPECT_TRUE(evaluate(UbRuntimeProfile::kRmLegacy, UbTransportMode::kRc,
-                         false, false, true)
+    // RM without physical-only selection is rejected, pooled or not.
+    EXPECT_TRUE(evaluate(UbTransportMode::kRm, false, false, false)
                     .IsInvalidArgument());
-    // A well-formed RM Legacy configuration passes the config gate; the
+    EXPECT_TRUE(evaluate(UbTransportMode::kRm, true, false, false)
+                    .IsInvalidArgument());
+    // A well-formed unpooled RM configuration passes the config gate; the
     // provider/capability gates run during install and fail closed there.
-    EXPECT_TRUE(evaluate(UbRuntimeProfile::kRmLegacy, UbTransportMode::kRm,
-                         false, false, true)
-                    .ok());
-    EXPECT_TRUE(evaluate(UbRuntimeProfile::kRmLegacy, UbTransportMode::kRm,
-                         true, false, true)
-                    .IsInvalidArgument());
-    // Probing stays independent of the RM profile as well.
-    EXPECT_TRUE(evaluate(UbRuntimeProfile::kRmLegacy, UbTransportMode::kRm,
-                         false, true, true)
-                    .ok());
-    // RM Legacy is physical-only: no bonding device may be selected.
-    EXPECT_TRUE(evaluate(UbRuntimeProfile::kRmLegacy, UbTransportMode::kRm,
-                         false, false, false)
-                    .IsInvalidArgument());
+    EXPECT_TRUE(evaluate(UbTransportMode::kRm, false, false, true).ok());
+    // Probing stays independent of the RM form as well.
+    EXPECT_TRUE(evaluate(UbTransportMode::kRm, false, true, true).ok());
 
-    EXPECT_TRUE(evaluate(UbRuntimeProfile::kRmPool, UbTransportMode::kRm, false,
-                         true, true)
+    // Pooled RM is physical-only: no bonding device may be selected.
+    EXPECT_TRUE(evaluate(UbTransportMode::kRm, true, true, false)
                     .IsInvalidArgument());
-    // rm_pool does not require probing to be enabled (M-3): the pooled data
+    // Pooling does not require probing to be enabled (M-3): the pooled data
     // path only needs the pool switch and the RM transport.
-    EXPECT_TRUE(evaluate(UbRuntimeProfile::kRmPool, UbTransportMode::kRm, true,
-                         false, true)
-                    .ok());
+    EXPECT_TRUE(evaluate(UbTransportMode::kRm, true, false, true).ok());
     // A well-formed pooled configuration passes the config gate; install-time
     // capability/budget gates still fail closed before native resources.
-    EXPECT_TRUE(evaluate(UbRuntimeProfile::kRmPool, UbTransportMode::kRm, true,
-                         true, true)
-                    .ok());
-    // rm_pool is physical-only: no bonding device may be selected.
-    EXPECT_TRUE(evaluate(UbRuntimeProfile::kRmPool, UbTransportMode::kRm, true,
-                         true, false)
-                    .IsInvalidArgument());
+    EXPECT_TRUE(evaluate(UbTransportMode::kRm, true, true, true).ok());
 }
 
-TEST(UbParamsTest, RmLegacyResolvesToRmRuntimeMode) {
+TEST(UbParamsTest, UnpooledRmResolvesToRmUnPooledRuntimeMode) {
     UbParams params;
-    params.runtime_profile = UbRuntimeProfile::kRmLegacy;
     params.trans_mode = UbTransportMode::kRm;
     params.physical_only = true;
     UbRuntimeMode resolved = UbRuntimeMode::kRcLegacy;
     ASSERT_TRUE(resolveUbRuntimeMode(params, resolved).ok());
-    EXPECT_EQ(resolved, UbRuntimeMode::kRmLegacy);
+    EXPECT_EQ(resolved, UbRuntimeMode::kRmUnPooled);
+}
+
+TEST(UbParamsTest, PooledRmResolvesToRmPooledRuntimeMode) {
+    UbParams params;
+    params.trans_mode = UbTransportMode::kRm;
+    params.physical_only = true;
+    params.jetty_pool.enable = true;
+    UbRuntimeMode resolved = UbRuntimeMode::kRcLegacy;
+    ASSERT_TRUE(resolveUbRuntimeMode(params, resolved).ok());
+    EXPECT_EQ(resolved, UbRuntimeMode::kRmPooled);
 }
 
 TEST(UbParamsTest, RequireSameEidScopeDefaultsOnAndRoundTrips) {
@@ -418,32 +420,32 @@ TEST(UbParamsTest, RequireSameEidScopeDefaultsOnAndRoundTrips) {
     EXPECT_TRUE(params.require_same_eid_scope);
 }
 
-TEST(UbParamsTest, JettyReuseRequiresRmLegacyProfile) {
-    auto evaluate = [](UbRuntimeProfile profile, UbRuntimeMode& resolved) {
+TEST(UbParamsTest, JettyReuseRequiresUnpooledRmRuntime) {
+    auto evaluate = [](UbTransportMode mode, bool pool,
+                       UbRuntimeMode& resolved) {
         UbParams params;
-        params.runtime_profile = profile;
-        params.trans_mode = profile == UbRuntimeProfile::kRcLegacy
-                                ? UbTransportMode::kRc
-                                : UbTransportMode::kRm;
+        params.trans_mode = mode;
         params.jetty_reuse.enable = true;
-        // rm_pool is otherwise well-formed (pool+probe on) so the rejection
-        // can only come from the jetty_reuse gate itself.
-        params.jetty_pool.enable = profile == UbRuntimeProfile::kRmPool;
-        params.probe.enabled = profile == UbRuntimeProfile::kRmPool;
-        params.physical_only = profile == UbRuntimeProfile::kRmLegacy;
+        // The pooled combination is otherwise well-formed (pool+physical_only)
+        // so the rejection can only come from the jetty_reuse gate itself.
+        params.jetty_pool.enable = pool;
+        params.physical_only = mode == UbTransportMode::kRm;
         return resolveUbRuntimeMode(params, resolved);
     };
 
     UbRuntimeMode resolved = UbRuntimeMode::kRcLegacy;
     EXPECT_TRUE(
-        evaluate(UbRuntimeProfile::kRcLegacy, resolved).IsInvalidArgument());
+        evaluate(UbTransportMode::kRc, false, resolved).IsInvalidArgument());
     EXPECT_TRUE(
-        evaluate(UbRuntimeProfile::kRmPool, resolved).IsInvalidArgument());
-    ASSERT_TRUE(evaluate(UbRuntimeProfile::kRmLegacy, resolved).ok());
-    EXPECT_EQ(resolved, UbRuntimeMode::kRmLegacy);
+        evaluate(UbTransportMode::kRm, true, resolved).IsInvalidArgument());
+    ASSERT_TRUE(evaluate(UbTransportMode::kRm, false, resolved).ok());
+    EXPECT_EQ(resolved, UbRuntimeMode::kRmUnPooled);
 
-    // The config key must round-trip through FromConfig.
+    // The config key must round-trip through FromConfig. jetty_reuse is only
+    // legal in the unpooled RM runtime, so the fixture must select RM; a bare
+    // config defaults to rc and the FromConfig gate correctly rejects the key.
     Config config;
+    config.set("transports/ub/trans_mode", "rm");
     config.set("transports/ub/jetty_reuse/enable", true);
     UbParams params;
     ASSERT_TRUE(UbParams::FromConfig(config, params).ok());
@@ -525,9 +527,17 @@ TEST(UbParamsTest, RejectsUnknownRuntimeKeysAndNonFixedProbeRecovery) {
     config.set("transports/ub/trans_mode", "uc");
     EXPECT_TRUE(UbParams::FromConfig(config, params).IsInvalidArgument());
 
-    config.set("transports/ub/trans_mode", "rm");
-    config.set("transports/ub/probe/stop_on_recovery", false);
-    EXPECT_TRUE(UbParams::FromConfig(config, params).IsInvalidArgument());
+    Config trans_mode_only;
+    trans_mode_only.set("transports/ub/trans_mode", "uc");
+    EXPECT_TRUE(
+        UbParams::FromConfig(trans_mode_only, params).IsInvalidArgument());
+
+    // A fresh config: probe recovery semantics are validated independently of
+    // the removed runtime_profile key that made the earlier cases fail.
+    Config probe_config;
+    probe_config.set("transports/ub/trans_mode", "rm");
+    probe_config.set("transports/ub/probe/stop_on_recovery", false);
+    EXPECT_TRUE(UbParams::FromConfig(probe_config, params).IsInvalidArgument());
 }
 
 UbBootstrapDesc makeValidRmBootstrap() {
@@ -1218,7 +1228,7 @@ TEST(UbBootstrapTest, ValidatesPooledInventoryAndTargetTopology) {
 
 TEST(UbBootstrapTest, PooledV3GateClassifiesVersionsAndModes) {
     const auto pooled = makeValidPooledBootstrap();
-    EXPECT_TRUE(gateUbBootstrapForMode(UbBootstrapMode::kPooledRm,
+    EXPECT_TRUE(gateUbBootstrapForMode(UbBootstrapMode::kRmPooled,
                                        UbBootstrapProtocol::kAuto, pooled)
                     .ok());
     // A successful gate does not claim the pooled data plane exists.
@@ -1232,19 +1242,19 @@ TEST(UbBootstrapTest, PooledV3GateClassifiesVersionsAndModes) {
     // Requests carrying a reply envelope are responses, not requests.
     auto response = pooled;
     response.reply_msg = "response is not a request";
-    EXPECT_TRUE(gateUbBootstrapForMode(UbBootstrapMode::kPooledRm,
+    EXPECT_TRUE(gateUbBootstrapForMode(UbBootstrapMode::kRmPooled,
                                        UbBootstrapProtocol::kAuto, response)
                     .IsInvalidArgument());
 
     // Mixed versions are explicitly unsupported: v1/v2 never satisfy the
     // pooled gate and are not silently upgraded.
     const auto v2 = makeValidRmBootstrap();
-    EXPECT_TRUE(gateUbBootstrapForMode(UbBootstrapMode::kPooledRm,
+    EXPECT_TRUE(gateUbBootstrapForMode(UbBootstrapMode::kRmPooled,
                                        UbBootstrapProtocol::kAuto, v2)
                     .IsInvalidArgument());
     UbBootstrapDesc v1;
     v1.protocol_version = 1;
-    EXPECT_TRUE(gateUbBootstrapForMode(UbBootstrapMode::kPooledRm,
+    EXPECT_TRUE(gateUbBootstrapForMode(UbBootstrapMode::kRmPooled,
                                        UbBootstrapProtocol::kAuto, v1)
                     .IsInvalidArgument());
 }
@@ -2075,7 +2085,7 @@ TEST(UbRailSelectionTest, AttemptOrderVisitsEveryRailExactlyOnce) {
 // Transport mode normalization.
 //
 // The adapter options carry the same "is this RM?" concept twice:
-// transport_mode (probe path, rm_pool) and trans_mode (RM Legacy). A caller
+// transport_mode (probe path, pooled RM) and trans_mode (unpooled RM). A caller
 // may set only one of them, so JFC creation, JFS creation and the post gate
 // must all derive the native mode from isReliableMessage(). These tests pin
 // the four production profiles and the native invariants they depend on.
@@ -2092,10 +2102,10 @@ TEST(UbTransportModeNormalizationTest, AllProfilesResolveConsistently) {
         // Probe: only the adapter-level spelling is set. Before the fix this
         // combination created an RC JFR and an RC JFS.
         {"probe", JettyTransportMode::kRm, kUrmaTransportModeRc, true},
-        // RM Legacy: only the native spelling is set.
-        {"rm_legacy", JettyTransportMode::kRc, kUrmaTransportModeRm, true},
-        // rm_pool: both spellings are set.
-        {"rm_pool", JettyTransportMode::kRm, kUrmaTransportModeRm, true},
+        // Unpooled RM: only the native spelling is set.
+        {"rm_unpooled", JettyTransportMode::kRc, kUrmaTransportModeRm, true},
+        // Pooled RM: both spellings are set.
+        {"rm_pooled", JettyTransportMode::kRm, kUrmaTransportModeRm, true},
         // RC Legacy: neither spelling selects RM.
         {"rc_legacy", JettyTransportMode::kRc, kUrmaTransportModeRc, false},
     };

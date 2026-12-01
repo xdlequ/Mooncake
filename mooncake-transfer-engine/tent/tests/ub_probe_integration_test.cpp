@@ -696,7 +696,6 @@ TEST(UbProbeIntegrationTest, DeclaredProbeTopologyInstallsWithAnEmptyGraph) {
     ASSERT_NE(control, nullptr);
 
     auto config = makeTransportConfig(/*probe_enabled=*/true);
-    config->set("transports/ub/runtime_profile", "rm_legacy");
     config->set("transports/ub/trans_mode", "rm");
     config->set("transports/ub/physical_only", true);
     config->set("transports/ub/probe/provider", "standalone");
@@ -796,7 +795,6 @@ TEST(UbProbeIntegrationTest, DeclaredModeOnlyOpensDeclaredBusinessContexts) {
     auto control = startFakeControl(topology, segment_name);
     ASSERT_NE(control, nullptr);
     auto config = makeTransportConfig(/*probe_enabled=*/true);
-    config->set("transports/ub/runtime_profile", "rm_legacy");
     config->set("transports/ub/trans_mode", "rm");
     config->set("transports/ub/physical_only", true);
     config->set("transports/ub/probe/provider", "standalone");

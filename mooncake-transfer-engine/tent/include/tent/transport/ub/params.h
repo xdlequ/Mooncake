@@ -42,28 +42,27 @@ namespace mooncake {
 namespace tent {
 namespace ub {
 
-// Runtime selection is explicit and fail-closed. RC legacy is the default.
-// RM legacy must be requested explicitly (runtime_profile=rm_legacy,
-// trans_mode=rm, physical_only=true) and passes the config gate only when
-// every structural constraint holds; provider/capability gates still run at
-// install time before any native resource is created. Pooled RM
-// (runtime_profile=rm_pool) additionally requires jetty_pool.enable and
-// probe.enabled, stays fail-closed against jetty_pool.force_disable, and
-// runs its capability/budget gates during install.
-enum class UbRuntimeProfile : uint8_t {
-    kRcLegacy,
-    kRmLegacy,
-    kRmPool,
-};
+// Runtime selection is explicit and fail-closed. There is no separate
+// runtime_profile classification: the runtime form is derived from exactly two
+// orthogonal keys — trans_mode (rc|rm) and jetty_pool/enable. RC legacy is
+// the default (trans_mode=rc). RM must be requested explicitly
+// (trans_mode=rm, physical_only=true); with jetty_pool.enable=true it runs
+// the pooled data path, with jetty_pool.enable=false the unpooled RM data
+// path, which doubles as the escape channel from pooling. Every structural
+// constraint is checked by the config gate before any native resource is
+// created; provider/capability gates still run at install time. The removed
+// runtime_profile key (rc_legacy/rm_legacy/rm_pool) is rejected fail-closed
+// with migration guidance.
 
 enum class UbTransportMode : uint8_t {
     kRc,
     kRm,
 };
 
-// Pooled send-path switches. `rm_pool` additionally requires jetty_pool/enable
-// and the RM transport mode (M-3); force_disable is the runtime brake and wins
-// over every other key.
+// Pooled send-path switches. jetty_pool/enable is the independent pooling
+// toggle and additionally requires trans_mode=rm (the pooled data path is an
+// RM-only runtime); force_disable is the runtime brake and wins over every
+// other key.
 struct UbJettyPoolParams {
     bool enable = false;
     bool force_disable = false;
@@ -92,11 +91,11 @@ struct UbJettyPoolParams {
     uint32_t cooldown_ms = 1000;
 };
 
-// Simple send-Jetty reuse for RM Legacy: endpoints lease their Jetty set
-// from a per-context idle pool and retired incarnations return drained
-// Jettys to it (LIFO), avoiding createJetty/deleteJetty churn. This is a
-// lightweight reuse switch, distinct from the full rm_pool profile: it never
-// shares a Jetty across concurrent endpoint incarnations and leaves the
+// Simple send-Jetty reuse for the unpooled RM runtime: endpoints lease their
+// Jetty set from a per-context idle pool and retired incarnations return
+// drained Jettys to it (LIFO), avoiding createJetty/deleteJetty churn. This is
+// a lightweight reuse switch, distinct from the full pooled RM runtime: it
+// never shares a Jetty across concurrent endpoint incarnations and leaves the
 // imported-target ownership model unchanged.
 struct UbJettyReuseParams {
     bool enable = false;
@@ -141,11 +140,15 @@ struct UbNativeBudgetParams {
     uint32_t replacement_reserve = 2;
 };
 
-// The mode a caller may actually enter after gate evaluation.
+// The mode a caller may actually enter after gate evaluation. Derived from
+// trans_mode and jetty_pool/enable only (never configured directly):
+//   trans_mode=rc                 -> kRcLegacy
+//   trans_mode=rm, jetty_pool off -> kRmUnPooled (escape channel from pooling)
+//   trans_mode=rm, jetty_pool on  -> kRmPooled
 enum class UbRuntimeMode : uint8_t {
     kRcLegacy,
-    kRmLegacy,
-    kPooledRm,
+    kRmUnPooled,
+    kRmPooled,
 };
 
 // Stable spelling for logs and diagnostics. Never derive a runtime decision
@@ -154,26 +157,12 @@ inline const char* ubRuntimeModeName(UbRuntimeMode mode) noexcept {
     switch (mode) {
         case UbRuntimeMode::kRcLegacy:
             return "rc_legacy";
-        case UbRuntimeMode::kRmLegacy:
-            return "rm_legacy";
-        case UbRuntimeMode::kPooledRm:
-            return "rm_pool";
+        case UbRuntimeMode::kRmUnPooled:
+            return "rm_unpooled";
+        case UbRuntimeMode::kRmPooled:
+            return "rm_pooled";
     }
     return "unknown";
-}
-
-inline bool parseUbRuntimeProfile(std::string_view value,
-                                  UbRuntimeProfile& profile) {
-    if (value == "rc_legacy" || value == "RC_LEGACY") {
-        profile = UbRuntimeProfile::kRcLegacy;
-    } else if (value == "rm_legacy" || value == "RM_LEGACY") {
-        profile = UbRuntimeProfile::kRmLegacy;
-    } else if (value == "rm_pool" || value == "RM_POOL") {
-        profile = UbRuntimeProfile::kRmPool;
-    } else {
-        return false;
-    }
-    return true;
 }
 
 inline bool parseUbTransportMode(std::string_view value,
@@ -186,18 +175,6 @@ inline bool parseUbTransportMode(std::string_view value,
         return false;
     }
     return true;
-}
-
-inline const char* ubRuntimeProfileName(UbRuntimeProfile profile) noexcept {
-    switch (profile) {
-        case UbRuntimeProfile::kRcLegacy:
-            return "rc_legacy";
-        case UbRuntimeProfile::kRmLegacy:
-            return "rm_legacy";
-        case UbRuntimeProfile::kRmPool:
-            return "rm_pool";
-    }
-    return "unknown";
 }
 
 inline const char* ubTransportModeName(UbTransportMode mode) noexcept {
@@ -256,7 +233,7 @@ struct UbParams {
     uint32_t post_idle_spin_us = 1000;
 
     // Defaults are the verified RC legacy baseline; pool and probe stay off.
-    UbRuntimeProfile runtime_profile = UbRuntimeProfile::kRcLegacy;
+    // The runtime form is derived from trans_mode + jetty_pool/enable.
     UbTransportMode trans_mode = UbTransportMode::kRc;
     // Explicit bootstrap protocol selector (design §6). kAuto derives the
     // version from the runtime mode; v1/v2 force one version and reject the
@@ -265,7 +242,7 @@ struct UbParams {
     UbJettyPoolParams jetty_pool;
     UbClaimParams claim;
     UbJettyReuseParams jetty_reuse;
-    // Pooled data-path knobs; dormant until the rm_pool gate matrix passes.
+    // Pooled data-path knobs; dormant until the pooled RM gate matrix passes.
     UbSendPoolParams send_pool;
     UbNativeBudgetParams native_budget;
     // Historical default of the node-level cap below. Keeping the value at 8
@@ -276,8 +253,9 @@ struct UbParams {
     // generations of one node. Configured through
     // transports/ub/max_target_jetties_per_node or the dedicated
     // MC_URMA_MAX_TARGET_JETTIES_PER_NODE env override; absent keeps the
-    // default above. 0 is never unlimited. Frozen at node install for rm_pool;
-    // RC/RM legacy semantics are unchanged by this key.
+    // default above. 0 is never unlimited. Frozen at node install for the
+    // pooled RM runtime; RC and unpooled-RM semantics are unchanged by this
+    // key.
     uint32_t max_target_jetties_per_node = kDefaultMaxTargetJettiesPerNode;
 
     bool enable_bandwidth_estimation = true;
@@ -402,7 +380,11 @@ struct UbParams {
         CHECK_STATUS(readBool(config, "transports/ub/enable_notifications",
                               parsed.enable_notifications,
                               parsed.enable_notifications));
-        CHECK_STATUS(readRuntimeProfile(config, parsed.runtime_profile));
+        // The runtime_profile classification was removed: the runtime form is
+        // now derived from trans_mode + jetty_pool/enable. A leftover key is
+        // an operator error, so reject it fail-closed with migration
+        // guidance instead of guessing which runtime it meant.
+        CHECK_STATUS(rejectRemovedRuntimeProfile(config));
         CHECK_STATUS(readTransportMode(config, parsed.trans_mode));
         CHECK_STATUS(readBool(config, "transports/ub/jetty_pool/enable",
                               parsed.jetty_pool.enable,
@@ -527,30 +509,6 @@ struct UbParams {
         CHECK_STATUS(readNodeTargetQuotaLimit(
             config, parsed.max_target_jetties_per_node));
 
-        // Pooled RM runtime selection (W3, §12). Every key is optional and the
-        // defaults reproduce the RC legacy baseline byte for byte.
-        std::string runtime_profile;
-        CHECK_STATUS(readStringEnum(
-            config, "transports/ub/runtime_profile", "rc_legacy",
-            {"rc_legacy", "rm_legacy", "rm_pool"}, runtime_profile));
-        if (!parseUbRuntimeProfile(runtime_profile, parsed.runtime_profile)) {
-            return Status::InvalidArgument(
-                "transports/ub/runtime_profile must be rc_legacy, rm_legacy or "
-                "rm_pool");
-        }
-        // RM pool shares one JFC per Context across all send and receive
-        // Jettys, and one poller can service every Context's JFC. Keep the
-        // RC/RM legacy defaults and allow explicit scaling overrides.
-        if (parsed.runtime_profile == UbRuntimeProfile::kRmPool) {
-            if (config.get<json>("transports/ub/jfc_per_context", json())
-                    .is_null()) {
-                parsed.jfc_per_context = 1;
-            }
-            if (config.get<json>("transports/ub/poller_count", json())
-                    .is_null()) {
-                parsed.poller_count = 1;
-            }
-        }
         std::string trans_mode;
         CHECK_STATUS(readStringEnum(config, "transports/ub/trans_mode", "rc",
                                     {"rc", "rm"}, trans_mode));
@@ -564,6 +522,21 @@ struct UbParams {
         CHECK_STATUS(readBool(config, "transports/ub/jetty_pool/force_disable",
                               parsed.jetty_pool.force_disable,
                               parsed.jetty_pool.force_disable));
+        // Pooled RM capacity defaults (W3, §12). The pooled runtime shares
+        // one JFC per Context across all send and receive Jettys, and one
+        // poller can service every Context's JFC. The RC/unpooled-RM defaults
+        // are kept; explicit values still override these.
+        if (parsed.trans_mode == UbTransportMode::kRm &&
+            parsed.jetty_pool.enable) {
+            if (config.get<json>("transports/ub/jfc_per_context", json())
+                    .is_null()) {
+                parsed.jfc_per_context = 1;
+            }
+            if (config.get<json>("transports/ub/poller_count", json())
+                    .is_null()) {
+                parsed.poller_count = 1;
+            }
+        }
         CHECK_STATUS(readBool(config, "transports/ub/jetty_pool/claim/enabled",
                               parsed.claim.enabled, parsed.claim.enabled));
         // Queue and recovery budgets (design §9.1/§11.4).
@@ -710,11 +683,11 @@ struct UbParams {
                     "transports/ub/probe/device_filter; local_ports bind "
                     "selects the probe devices");
             }
-            if (parsed.runtime_profile == UbRuntimeProfile::kRcLegacy) {
+            if (parsed.trans_mode == UbTransportMode::kRc) {
                 return Status::InvalidArgument(
-                    "declared probe topology requires an RM runtime "
-                    "(runtime_profile=rm_legacy or rm_pool); RC legacy has no "
-                    "probe transport");
+                    "declared probe topology requires the RM transport "
+                    "(trans_mode=rm); the RC runtime has no probe "
+                    "transport");
             }
             if (!config.get<json>("transports/ub/probe/enabled", json())
                      .is_null() &&
@@ -797,56 +770,42 @@ struct UbParams {
             return Status::InvalidArgument(
                 "transports/ub/task_max_inflight_attempts must be >= 1");
         }
-        if (parsed.runtime_profile == UbRuntimeProfile::kRcLegacy) {
-            if (parsed.trans_mode != UbTransportMode::kRc) {
-                return Status::InvalidArgument(
-                    "runtime_profile=rc_legacy requires trans_mode=rc");
-            }
+        // Transport/pool cross-checks. The runtime form is derived from
+        // trans_mode and jetty_pool/enable; every inconsistent pair is
+        // rejected with its own message so an operator can tell which keys
+        // disagree.
+        if (parsed.trans_mode == UbTransportMode::kRc) {
             if (parsed.jetty_pool.enable) {
                 return Status::InvalidArgument(
                     "transports/ub/jetty_pool/enable requires "
-                    "runtime_profile=rm_pool");
+                    "transports/ub/trans_mode=rm");
             }
-        } else if (parsed.runtime_profile == UbRuntimeProfile::kRmLegacy) {
-            if (parsed.trans_mode != UbTransportMode::kRm) {
+            if (parsed.jetty_reuse.enable) {
                 return Status::InvalidArgument(
-                    "runtime_profile=rm_legacy requires trans_mode=rm");
+                    "transports/ub/jetty_reuse/enable requires "
+                    "transports/ub/trans_mode=rm");
             }
-            if (parsed.jetty_pool.enable) {
-                return Status::InvalidArgument(
-                    "runtime_profile=rm_legacy must not enable jetty_pool");
-            }
-        } else if (parsed.runtime_profile == UbRuntimeProfile::kRmPool) {
-            // M-3: rm_pool does NOT force probe/enabled. Probing stays an
-            // independent v1.7 decision; the pooled data path only requires
-            // the RM transport, the pool switch and at least one serving slot.
-            if (parsed.trans_mode != UbTransportMode::kRm) {
-                return Status::InvalidArgument(
-                    "runtime_profile=rm_pool requires trans_mode=rm");
-            }
-            if (!parsed.jetty_pool.enable) {
-                return Status::InvalidArgument(
-                    "runtime_profile=rm_pool requires jetty_pool/enable=true");
-            }
+        } else if (parsed.jetty_pool.enable) {
+            // Pooled RM. M-3: pooling does NOT force probe/enabled. Probing
+            // stays an independent decision; the pooled data path only
+            // requires the RM transport, the pool switch and at least one
+            // serving slot.
             if (parsed.jetty_pool.force_disable) {
                 return Status::InvalidArgument(
-                    "runtime_profile=rm_pool is rejected while "
+                    "transports/ub/jetty_pool/enable=true is rejected while "
                     "jetty_pool/force_disable=true");
+            }
+            if (parsed.jetty_reuse.enable) {
+                return Status::InvalidArgument(
+                    "transports/ub/jetty_reuse/enable is not part of the "
+                    "pooled RM runtime; disable jetty_pool/enable or "
+                    "jetty_reuse/enable");
             }
             if (parsed.jetty_pool.business_desired_serving < 1) {
                 return Status::InvalidArgument(
-                    "runtime_profile=rm_pool requires "
+                    "transports/ub/jetty_pool/enable=true requires "
                     "jetty_pool/business_desired_serving >= 1");
             }
-        } else if (parsed.jetty_pool.enable) {
-            return Status::InvalidArgument(
-                "transports/ub/jetty_pool/enable requires "
-                "runtime_profile=rm_pool");
-        } else if (parsed.trans_mode == UbTransportMode::kRm &&
-                   parsed.runtime_profile != UbRuntimeProfile::kRmLegacy) {
-            return Status::InvalidArgument(
-                "transports/ub/trans_mode=rm requires runtime_profile="
-                "rm_legacy or rm_pool");
         }
 
         output = std::move(parsed);
@@ -864,26 +823,28 @@ struct UbParams {
     // keeps both behaviors inside one binary and makes the regression
     // boundary a pointer comparison.
     [[nodiscard]] bool pooledSendPoolRequested() const {
-        return runtime_profile == UbRuntimeProfile::kRmPool &&
-               jetty_pool.enable && !jetty_pool.force_disable;
+        return trans_mode == UbTransportMode::kRm && jetty_pool.enable &&
+               !jetty_pool.force_disable;
     }
 
    private:
-    static Status readRuntimeProfile(const Config& config,
-                                     UbRuntimeProfile& output) {
+    // Fail-closed rejection of the removed runtime_profile key. The
+    // rc_legacy/rm_legacy/rm_pool classification was collapsed into
+    // trans_mode + jetty_pool/enable, so a leftover key can only be an
+    // operator error; tell the operator exactly how to spell the old value
+    // with the new keys instead of guessing which runtime it meant.
+    static Status rejectRemovedRuntimeProfile(const Config& config) {
         static constexpr const char* kKey = "transports/ub/runtime_profile";
         const json value = config.get<json>(kKey, json());
         if (value.is_null()) return Status::OK();
-        if (!value.is_string()) {
-            return Status::InvalidArgument(std::string(kKey) +
-                                           " must be a string");
-        }
-        const auto text = value.get<std::string>();
-        if (!parseUbRuntimeProfile(text, output)) {
-            return Status::InvalidArgument(
-                std::string(kKey) + " must be rc_legacy, rm_legacy or rm_pool");
-        }
-        return Status::OK();
+        return Status::InvalidArgument(
+            std::string(kKey) +
+            " was removed; the runtime is now selected by "
+            "transports/ub/trans_mode plus transports/ub/jetty_pool/enable. "
+            "Migrate: rm_pool -> trans_mode=rm with jetty_pool/enable=true; "
+            "rm_legacy -> trans_mode=rm with jetty_pool/enable=false; "
+            "rc_legacy -> trans_mode=rc. The MC_URMA_TRANS_MODE env var "
+            "accepts rc|rm only; use MC_URMA_JETTY_POOL_ENABLE for pooling");
     }
 
     static Status readTransportMode(const Config& config,
@@ -1541,11 +1502,14 @@ struct UbParams {
 };
 
 // Evaluates the default-off matrix before any adapter or native resource is
-// created. Structural conflicts are rejected as invalid configuration; every
-// accepted mode still runs its provider/capability gates during install
-// before any native resource is created, and those gates fail closed instead
-// of silently running RC under an RM label. `jetty_pool/enable=false` alone
-// is not a failure: it simply selects the RC legacy baseline.
+// created. The runtime form is derived from exactly two orthogonal keys:
+// trans_mode (rc|rm) and jetty_pool/enable. Structural conflicts are
+// rejected as invalid configuration; every accepted mode still runs its
+// provider/capability gates during install before any native resource is
+// created, and those gates fail closed instead of silently running RC under
+// an RM label. trans_mode=rm with jetty_pool/enable=false is not a failure:
+// it selects the unpooled RM data path, which is the escape channel from
+// pooling.
 inline Status resolveUbRuntimeMode(const UbParams& params,
                                    UbRuntimeMode& mode) {
     const bool pool = params.jetty_pool.enable;
@@ -1556,8 +1520,7 @@ inline Status resolveUbRuntimeMode(const UbParams& params,
     // selection instead of only the first field that happened to disagree.
     const auto snapshot = [&] {
         std::ostringstream out;
-        out << "profile=" << ubRuntimeProfileName(params.runtime_profile)
-            << " trans_mode=" << ubTransportModeName(params.trans_mode)
+        out << "trans_mode=" << ubTransportModeName(params.trans_mode)
             << " jetty_pool=" << (pool ? "on" : "off") << " force_disable="
             << (params.jetty_pool.force_disable ? "true" : "false")
             << " jetty_reuse=" << (reuse ? "on" : "off")
@@ -1571,18 +1534,14 @@ inline Status resolveUbRuntimeMode(const UbParams& params,
         return status;
     };
 
-    if (params.runtime_profile == UbRuntimeProfile::kRcLegacy) {
-        if (params.trans_mode != UbTransportMode::kRc) {
-            return reject(Status::InvalidArgument(
-                "runtime_profile=rc_legacy requires trans_mode=rc"));
-        }
+    if (params.trans_mode == UbTransportMode::kRc) {
         if (pool) {
             return reject(Status::InvalidArgument(
-                "jetty_pool.enable requires runtime_profile=rm_pool"));
+                "trans_mode=rc requires jetty_pool/enable=false"));
         }
         if (reuse) {
             return reject(Status::InvalidArgument(
-                "jetty_reuse.enable requires runtime_profile=rm_legacy"));
+                "trans_mode=rc requires jetty_reuse/enable=false"));
         }
         mode = UbRuntimeMode::kRcLegacy;
         VLOG(1) << "UB runtime selection accepted: mode=rc_legacy "
@@ -1590,57 +1549,43 @@ inline Status resolveUbRuntimeMode(const UbParams& params,
         return Status::OK();
     }
 
-    if (params.trans_mode != UbTransportMode::kRm) {
+    // trans_mode == rm: physical-only selection is a hard RM requirement.
+    if (!params.physical_only) {
         return reject(Status::InvalidArgument(
-            "RM runtime profiles require trans_mode=rm"));
+            "trans_mode=rm requires physical_only=true"));
     }
-    if (params.runtime_profile == UbRuntimeProfile::kRmLegacy) {
-        if (pool) {
-            return reject(Status::InvalidArgument(
-                "runtime_profile=rm_legacy must not enable jetty_pool"));
-        }
-        if (!params.physical_only) {
-            return reject(Status::InvalidArgument(
-                "runtime_profile=rm_legacy requires physical_only=true"));
-        }
-        // A well-formed RM Legacy configuration passes the config gate. The
-        // provider/capability gates (trusted PHYSICAL identity, RM/RTP
-        // priority masks, bootstrap v2) run during install before any native
-        // resource is created and fail closed with NotImplemented or
-        // InvalidArgument; they never fall back to RC or bonding.
-        mode = UbRuntimeMode::kRmLegacy;
-        VLOG(1) << "UB runtime selection accepted: mode=rm_legacy "
+    if (!pool) {
+        // Unpooled RM (escape channel from pooling). A well-formed
+        // configuration passes the config gate; the provider/capability gates
+        // (trusted PHYSICAL identity, RM/RTP priority masks, bootstrap v2)
+        // run during install before any native resource is created and fail
+        // closed with NotImplemented or InvalidArgument; they never fall back
+        // to RC or bonding.
+        mode = UbRuntimeMode::kRmUnPooled;
+        VLOG(1) << "UB runtime selection accepted: mode=rm_unpooled "
                 << snapshot();
         return Status::OK();
     }
-
-    if (!pool) {
+    // Pooled RM. force_disable is the runtime brake and stays fail-closed: an
+    // operator that forced the pool off must not be overridden by the pool
+    // switch.
+    if (params.jetty_pool.force_disable) {
         return reject(Status::InvalidArgument(
-            "runtime_profile=rm_pool requires jetty_pool.enable=true"));
+            "trans_mode=rm with jetty_pool/enable=true is rejected while "
+            "jetty_pool/force_disable=true"));
     }
     if (reuse) {
         return reject(Status::InvalidArgument(
-            "jetty_reuse.enable requires runtime_profile=rm_legacy and is "
-            "not part of rm_pool"));
-    }
-    if (!params.physical_only) {
-        return reject(Status::InvalidArgument(
-            "runtime_profile=rm_pool requires physical_only=true"));
-    }
-    if (params.jetty_pool.force_disable) {
-        // The runtime brake stays fail-closed: an operator that forced the
-        // pool off must not be overridden by a profile selection.
-        return reject(
-            Status::InvalidArgument("runtime_profile=rm_pool is rejected while "
-                                    "jetty_pool.force_disable=true"));
+            "jetty_reuse/enable is not part of the pooled RM runtime; it "
+            "requires jetty_pool/enable=false"));
     }
     // A well-formed pooled RM configuration passes the config gate. The
     // provider/capability gate (trusted PHYSICAL identity, RM/RTP priority
     // masks), the device-level native budget and the JFC credit ledger are
     // installed during transport install before any pooled Jetty is created,
     // and every one of them fails closed.
-    mode = UbRuntimeMode::kPooledRm;
-    VLOG(1) << "UB runtime selection accepted: mode=rm_pool " << snapshot();
+    mode = UbRuntimeMode::kRmPooled;
+    VLOG(1) << "UB runtime selection accepted: mode=rm_pooled " << snapshot();
     return Status::OK();
 }
 

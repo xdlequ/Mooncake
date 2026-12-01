@@ -18,7 +18,7 @@ enum class UbBootstrapMode : uint8_t {
     // Pooled RM data plane (protocol v3): shared per-port targets, probe
     // authorization regions and the trusted inventory checksum. Distinct
     // from the legacy RM v2 endpoint-owned 1:1 target semantics.
-    kPooledRm,
+    kRmPooled,
 };
 
 // Explicit bootstrap protocol selector (design §4.2). `kAuto` derives the

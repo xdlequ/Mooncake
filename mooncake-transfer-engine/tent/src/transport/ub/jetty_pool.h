@@ -16,9 +16,9 @@
 
 namespace mooncake::tent::ub {
 
-// Legacy send-Jetty lifecycle pool, one per UbContext (RM Legacy only, gated
-// by transports.ub.jetty_reuse.enable). Endpoints lease their whole Jetty set
-// exclusively in prepare().
+// Legacy send-Jetty lifecycle pool, one per UbContext (unpooled RM only,
+// gated by transports.ub.jetty_reuse.enable). Endpoints lease their whole
+// Jetty set exclusively in prepare().
 //
 // Fail-closed reuse (C02 / G-01): a Jetty that has posted WRs and then been
 // RESET is NOT re-leased. The current ProviderContract carries no proven

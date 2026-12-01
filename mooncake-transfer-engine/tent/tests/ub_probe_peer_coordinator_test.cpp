@@ -108,7 +108,7 @@ struct Fixture {
         if (!config
                  .load(R"({
             "transports": {"ub": {
-                "runtime_profile": "rm_legacy", "trans_mode": "rm",
+                "trans_mode": "rm",
                 "probe": {
                     "enabled": true, "provider": "standalone",
                     "local_ports": [{"id": "P0", "bind": "ub:local0:eid0"}],

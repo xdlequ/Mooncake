@@ -76,7 +76,6 @@ std::string declaredJson(const std::string& local_ports,
                          const std::string& adjacency) {
     return R"({
         "transports": {"ub": {
-            "runtime_profile": "rm_legacy",
             "trans_mode": "rm",
             "probe": {
                 "enabled": true,
@@ -187,7 +186,7 @@ TEST(UbProbeTopologyTest, EidsAreMatchedCaseInsensitively) {
     for (char& c : upper) c = static_cast<char>(std::toupper(c));
     const std::string config = R"({
         "transports": {"ub": {
-            "runtime_profile": "rm_legacy", "trans_mode": "rm",
+            "trans_mode": "rm",
             "probe": {
                 "enabled": true, "provider": "standalone",
                 "local_ports": [
@@ -313,7 +312,7 @@ TEST(UbProbeTopologyTest, CrossScopeEdgeFailsInstallUnlessDisabled) {
         EXPECT_TRUE(config
                         .load(R"({
             "transports": {"ub": {
-                "runtime_profile": "rm_legacy", "trans_mode": "rm",
+                "trans_mode": "rm",
                 "probe": {
                     "enabled": true, "provider": "standalone",
                     "local_ports": [{"id": "P0", "bind": "ub:local0:eid0"}],

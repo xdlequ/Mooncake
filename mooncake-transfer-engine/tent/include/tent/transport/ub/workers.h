@@ -683,9 +683,9 @@ class UbWorkers final : public gate::Sink {
     std::shared_ptr<TombstoneTable> tombstones_;
     // W3 per-path in-flight ledger (scoring only, D-11). Pooled RM replaces
     // this source with the path registry's snapshots/charges; the ledger
-    // remains authoritative for RC and RM Legacy.
+    // remains authoritative for RC and unpooled RM.
     PathLoadLedger path_load_;
-    // C04 path layer. Null for RC / RM Legacy / test transports without the
+    // C04 path layer. Null for RC / unpooled RM / test transports without the
     // pooled runtime, so those paths are byte-for-byte unchanged.
     std::shared_ptr<UbPathRegistry> path_registry_;
     // C03 async bootstrap seam. Null keeps the synchronous inline resolve.

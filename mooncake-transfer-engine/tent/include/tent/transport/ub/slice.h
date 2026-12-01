@@ -615,9 +615,9 @@ struct UbTask : public std::enable_shared_from_this<UbTask> {
     using TerminalCallback = std::function<void(const TransferStatus&)>;
 
     // `max_inflight_attempts` is the task-level K gate of W3 (D-6, upstream
-    // §5.3). 0 keeps the slice unlimited, which is what the RC/RM legacy path
-    // and every pre-W3 test expect: K only becomes a hard constraint once the
-    // transport configures a pooled rm_pool task.
+    // §5.3). 0 keeps the slice unlimited, which is what the RC/unpooled-RM
+    // path and every pre-W3 test expect: K only becomes a hard constraint once
+    // the transport configures a pooled RM task.
     static Ptr create(Request request, TerminalCallback terminal_callback = {},
                       uint64_t created_ns = 0,
                       uint32_t max_inflight_attempts = 0) {

@@ -413,22 +413,19 @@ TEST(TransferEngineConfigOverrideTest, LocalHostnameEnvOverridesMcTentConf) {
     EXPECT_EQ(config.get("rpc_server_hostname", ""), "10.0.0.2");
 }
 
-// MC_URMA_TRANS_MODE lets benchmarks switch the UB runtime mode without
+// MC_URMA_TRANS_MODE lets benchmarks switch the UB transport mode without
 // editing the JSON config. The env var is the authoritative selector
-// (rc | rm | rm_legacy | rm_pool, case-insensitive):
-//  - rc aligns the profile to RC Legacy, so a value conflicting with the
-//    JSON config switches modes instead of tripping the runtime matrix;
-//  - rm keeps an RM-family profile already chosen by the JSON config
-//    (rm_legacy or rm_pool, including its pool tuning) and only defaults
-//    RC-oriented configs to rm_legacy (+ physical_only); the rm branch
-//    never assigns rc_legacy;
-//  - rm_pool forces the pooled profile plus its required gate keys;
-//  - rm_legacy is the dedicated escape channel from rm_pool: it forces the
-//    legacy profile and neutralizes the pooled keys so the two runtimes can
-//    never conflict.
-// device_identities (required by physical_only) still come from
-// MC_TENT_CONF; an unset/empty env keeps the JSON values; an illegal value
-// fails loadFromEnv with a clear error.
+// (rc | rm, case-insensitive):
+//  - rc sets trans_mode=rc;
+//  - rm sets trans_mode=rm plus physical_only=true and keeps every
+//    jetty_pool/probe value already chosen by the JSON config, so a pooled
+//    RM config stays pooled and an unpooled one does not.
+// The historical rm_pool/rm_legacy spellings are rejected fail-closed with
+// migration guidance: pooling is an independent switch
+// (transports/ub/jetty_pool/enable or MC_URMA_JETTY_POOL_ENABLE), not a
+// transfer mode. device_identities (required by physical_only) still come
+// from MC_TENT_CONF; an unset/empty env keeps the JSON values; an illegal
+// value fails loadFromEnv with a clear error.
 TEST(TransferEngineConfigOverrideTest, UrmaTransModeEnvOverridesMcTentConf) {
     EnvVarGuard conf_guard("MC_TENT_CONF",
                            R"({"transports":{"ub":{"trans_mode":"rc"}}})");
@@ -438,30 +435,28 @@ TEST(TransferEngineConfigOverrideTest, UrmaTransModeEnvOverridesMcTentConf) {
     ASSERT_TRUE(ConfigHelper().loadFromEnv(config).ok());
 
     EXPECT_EQ(config.get("transports/ub/trans_mode", ""), "rm");
-    EXPECT_EQ(config.get("transports/ub/runtime_profile", ""), "rm_legacy");
     EXPECT_TRUE(config.get("transports/ub/physical_only", false));
 }
 
-TEST(TransferEngineConfigOverrideTest, UrmaTransModeRcFlipsRmLegacyJson) {
+TEST(TransferEngineConfigOverrideTest, UrmaTransModeRcFlipsRmJson) {
     EnvVarGuard conf_guard(
-        "MC_TENT_CONF", R"({"transports":{"ub":{"runtime_profile":"rm_legacy",)"
-                        R"("trans_mode":"rm","physical_only":true}}})");
+        "MC_TENT_CONF", R"({"transports":{"ub":{"trans_mode":"rm",)"
+                        R"("physical_only":true}}})");
     EnvVarGuard mode_guard("MC_URMA_TRANS_MODE", "RC");
 
     Config config;
     ASSERT_TRUE(ConfigHelper().loadFromEnv(config).ok());
 
     EXPECT_EQ(config.get("transports/ub/trans_mode", ""), "rc");
-    EXPECT_EQ(config.get("transports/ub/runtime_profile", ""), "rc_legacy");
     // rc keeps the physical-device pinning from the JSON untouched.
     EXPECT_TRUE(config.get("transports/ub/physical_only", false));
 }
 
-// MC_URMA_TRANS_MODE=rm must not clobber an RM-family profile selected by
-// the JSON config: rm_legacy stays rm_legacy.
-TEST(TransferEngineConfigOverrideTest, UrmaTransModeRmKeepsRmLegacyProfile) {
+// MC_URMA_TRANS_MODE=rm must not clobber pool/probe keys selected by the
+// JSON config: an unpooled RM config stays unpooled.
+TEST(TransferEngineConfigOverrideTest, UrmaTransModeRmKeepsJsonPoolChoice) {
     EnvVarGuard conf_guard(
-        "MC_TENT_CONF", R"({"transports":{"ub":{"runtime_profile":"rm_legacy",)"
+        "MC_TENT_CONF", R"({"transports":{"ub":{"trans_mode":"rm",)"
                         R"("physical_only":true}}})");
     EnvVarGuard mode_guard("MC_URMA_TRANS_MODE", "RM");
 
@@ -469,19 +464,22 @@ TEST(TransferEngineConfigOverrideTest, UrmaTransModeRmKeepsRmLegacyProfile) {
     ASSERT_TRUE(ConfigHelper().loadFromEnv(config).ok());
 
     EXPECT_EQ(config.get("transports/ub/trans_mode", ""), "rm");
-    EXPECT_EQ(config.get("transports/ub/runtime_profile", ""), "rm_legacy");
+    // The rm branch no longer materializes profile keys: pooling keeps the
+    // JSON choice, and an absent key means the default (off). The default
+    // here is false, so a regression that turns the pool on still fails.
+    EXPECT_FALSE(config.get("transports/ub/jetty_pool/enable", false));
     EXPECT_TRUE(config.get("transports/ub/physical_only", false));
 }
 
-// MC_URMA_TRANS_MODE=rm must not clobber an rm_pool profile selected by the
-// JSON config: the profile and its custom jetty_pool/send_pool/native_budget
-// tuning survive the env override, physical_only is aligned, and the full gate
-// resolves to pooled RM with the JSON values still effective.
+// MC_URMA_TRANS_MODE=rm must not clobber a pooled RM config selected by the
+// JSON config: the jetty_pool/send_pool/native_budget tuning survives the
+// env override, physical_only is aligned, and the full gate resolves to
+// pooled RM with the JSON values still effective.
 TEST(TransferEngineConfigOverrideTest,
-     UrmaTransModeRmKeepsRmPoolProfileAndTuning) {
+     UrmaTransModeRmKeepsPooledConfigAndTuning) {
     EnvVarGuard conf_guard(
         "MC_TENT_CONF", R"({"transports":{"ub":{)"
-                        R"("runtime_profile":"rm_pool",)"
+                        R"("trans_mode":"rm",)"
                         R"("jetty_pool":{"enable":true,)"
                         R"("business_desired_serving":7},)"
                         R"("probe":{"enabled":true,"stop_on_recovery":true},)"
@@ -501,7 +499,6 @@ TEST(TransferEngineConfigOverrideTest,
     ASSERT_TRUE(ConfigHelper().loadFromEnv(config).ok());
 
     EXPECT_EQ(config.get("transports/ub/trans_mode", ""), "rm");
-    EXPECT_EQ(config.get("transports/ub/runtime_profile", ""), "rm_pool");
     EXPECT_TRUE(config.get("transports/ub/physical_only", false));
     // Custom pool tuning from the JSON survives the env override.
     EXPECT_EQ(
@@ -511,9 +508,9 @@ TEST(TransferEngineConfigOverrideTest,
 
     ub::UbParams params;
     ASSERT_TRUE(ub::UbParams::FromConfig(config, params).ok());
-    ub::UbRuntimeMode resolved = ub::UbRuntimeMode::kRmLegacy;
+    ub::UbRuntimeMode resolved = ub::UbRuntimeMode::kRmUnPooled;
     ASSERT_TRUE(ub::resolveUbRuntimeMode(params, resolved).ok());
-    EXPECT_EQ(resolved, ub::UbRuntimeMode::kPooledRm);
+    EXPECT_EQ(resolved, ub::UbRuntimeMode::kRmPooled);
     // Effective params carry the JSON-defined custom values, not defaults.
     EXPECT_EQ(params.jetty_pool.business_desired_serving, 7U);
     EXPECT_EQ(params.task_max_inflight_attempts, 13U);
@@ -523,12 +520,39 @@ TEST(TransferEngineConfigOverrideTest,
     EXPECT_EQ(params.native_budget.replacement_reserve, 6U);
 }
 
-// MC_URMA_TRANS_MODE=rm_pool selects the pooled runtime outright: it sets
-// the profile plus the gate keys the pooled matrix requires, so even an
-// RC-oriented JSON config resolves to pooled RM (device_identities still
-// come from MC_TENT_CONF).
+// The removed rm_pool/rm_legacy spellings fail fast in loadFromEnv with
+// migration guidance instead of silently selecting a runtime.
 TEST(TransferEngineConfigOverrideTest,
-     UrmaTransModeRmPoolValueSelectsPooledRuntime) {
+     UrmaTransModeRemovedSpellingIsRejectedFailClosed) {
+    const std::string identities =
+        R"({"transports":{"ub":{"device_identities":[{)"
+        R"("native_device_name":"ubma_0",)"
+        R"("native_device_path":"/dev/uburma/0",)"
+        R"("eid":"0001:0002:0003:0004","eid_index":0,)"
+        R"("transport_modes":3,"kind":"physical"}]}}})";
+
+    for (const char* removed : {"rm_pool", "rm_legacy", "RM_POOL"}) {
+        EnvVarGuard conf_guard("MC_TENT_CONF", identities);
+        EnvVarGuard mode_guard("MC_URMA_TRANS_MODE", removed);
+
+        Config config;
+        const auto status = ConfigHelper().loadFromEnv(config);
+        ASSERT_TRUE(status.IsInvalidArgument()) << removed;
+        const std::string message = status.ToString();
+        EXPECT_NE(message.find("MC_URMA_JETTY_POOL_ENABLE"),
+                  std::string::npos)
+            << removed;
+        EXPECT_NE(message.find("runtime_profile"), std::string::npos)
+            << removed;
+    }
+}
+
+// MC_URMA_JETTY_POOL_ENABLE is the independent pooling switch. Combined
+// with MC_URMA_TRANS_MODE=rm it selects the pooled runtime outright, so
+// even an RC-oriented JSON config resolves to pooled RM (device_identities
+// still come from MC_TENT_CONF).
+TEST(TransferEngineConfigOverrideTest,
+     JettyPoolEnableEnvSelectsPooledRuntime) {
     EnvVarGuard conf_guard("MC_TENT_CONF",
                            R"({"transports":{"ub":{"trans_mode":"rc",)"
                            R"("device_identities":[{)"
@@ -536,33 +560,33 @@ TEST(TransferEngineConfigOverrideTest,
                            R"("native_device_path":"/dev/uburma/0",)"
                            R"("eid":"0001:0002:0003:0004","eid_index":0,)"
                            R"("transport_modes":3,"kind":"physical"}]}}})");
-    EnvVarGuard mode_guard("MC_URMA_TRANS_MODE", "rm_pool");
+    EnvVarGuard mode_guard("MC_URMA_TRANS_MODE", "rm");
+    EnvVarGuard pool_guard("MC_URMA_JETTY_POOL_ENABLE", "true");
 
     Config config;
     ASSERT_TRUE(ConfigHelper().loadFromEnv(config).ok());
 
     EXPECT_EQ(config.get("transports/ub/trans_mode", ""), "rm");
-    EXPECT_EQ(config.get("transports/ub/runtime_profile", ""), "rm_pool");
     EXPECT_TRUE(config.get("transports/ub/jetty_pool/enable", false));
-    EXPECT_TRUE(config.get("transports/ub/probe/enabled", false));
     EXPECT_TRUE(config.get("transports/ub/physical_only", false));
 
     ub::UbParams params;
     ASSERT_TRUE(ub::UbParams::FromConfig(config, params).ok());
     ub::UbRuntimeMode resolved = ub::UbRuntimeMode::kRcLegacy;
     ASSERT_TRUE(ub::resolveUbRuntimeMode(params, resolved).ok());
-    EXPECT_EQ(resolved, ub::UbRuntimeMode::kPooledRm);
+    EXPECT_EQ(resolved, ub::UbRuntimeMode::kRmPooled);
 }
 
-// MC_URMA_TRANS_MODE=rm_legacy is the dedicated escape channel from rm_pool:
-// over a fully pooled JSON config it forces rm_legacy and neutralizes the
-// pooled keys, so the escaped runtime can never conflict with rm_pool and
-// resolves to legacy RM.
+// MC_URMA_JETTY_POOL_ENABLE=false is the escape channel from a pooled JSON
+// config: the pool switch is flipped off, the force_disable brake stays
+// untouched (it is inert while the pool is off and must still win if the
+// pool is re-enabled later), and the gate resolves to unpooled RM.
 TEST(TransferEngineConfigOverrideTest,
-     UrmaTransModeRmLegacyValueEscapesPooledJson) {
+     JettyPoolDisableEnvEscapesPooledJson) {
     EnvVarGuard conf_guard(
         "MC_TENT_CONF", R"({"transports":{"ub":{)"
-                        R"("runtime_profile":"rm_pool",)"
+                        R"("trans_mode":"rm",)"
+                        R"("physical_only":true,)"
                         R"("jetty_pool":{"enable":true,"force_disable":true,)"
                         R"("business_desired_serving":7},)"
                         R"("probe":{"enabled":true,"stop_on_recovery":true},)"
@@ -571,27 +595,35 @@ TEST(TransferEngineConfigOverrideTest,
                         R"("native_device_path":"/dev/uburma/0",)"
                         R"("eid":"0001:0002:0003:0004","eid_index":0,)"
                         R"("transport_modes":3,"kind":"physical"}]}}})");
-    EnvVarGuard mode_guard("MC_URMA_TRANS_MODE", "rm_legacy");
+    EnvVarGuard pool_guard("MC_URMA_JETTY_POOL_ENABLE", "false");
 
     Config config;
     ASSERT_TRUE(ConfigHelper().loadFromEnv(config).ok());
 
     EXPECT_EQ(config.get("transports/ub/trans_mode", ""), "rm");
-    EXPECT_EQ(config.get("transports/ub/runtime_profile", ""), "rm_legacy");
-    // Pooled keys are neutralized so rm_legacy cannot trip the pool gates.
     EXPECT_FALSE(config.get("transports/ub/jetty_pool/enable", true));
-    EXPECT_FALSE(config.get("transports/ub/probe/enabled", true));
     EXPECT_TRUE(config.get("transports/ub/physical_only", false));
     // force_disable is the only residual jetty_pool key: the escape branch
-    // leaves the operator brake untouched (it is inert under rm_legacy and
-    // must still win if the pool is re-selected later).
+    // leaves the operator brake untouched.
     EXPECT_TRUE(config.get("transports/ub/jetty_pool/force_disable", false));
 
     ub::UbParams params;
     ASSERT_TRUE(ub::UbParams::FromConfig(config, params).ok());
-    ub::UbRuntimeMode resolved = ub::UbRuntimeMode::kPooledRm;
+    ub::UbRuntimeMode resolved = ub::UbRuntimeMode::kRmPooled;
     ASSERT_TRUE(ub::resolveUbRuntimeMode(params, resolved).ok());
-    EXPECT_EQ(resolved, ub::UbRuntimeMode::kRmLegacy);
+    EXPECT_EQ(resolved, ub::UbRuntimeMode::kRmUnPooled);
+}
+
+// An illegal MC_URMA_JETTY_POOL_ENABLE value fails loadFromEnv instead of
+// being silently interpreted.
+TEST(TransferEngineConfigOverrideTest, JettyPoolEnableEnvRejectsGarbage) {
+    EnvVarGuard pool_guard("MC_URMA_JETTY_POOL_ENABLE", "maybe");
+
+    Config config;
+    const auto status = ConfigHelper().loadFromEnv(config);
+    ASSERT_TRUE(status.IsInvalidArgument());
+    EXPECT_NE(status.ToString().find("MC_URMA_JETTY_POOL_ENABLE"),
+              std::string::npos);
 }
 
 // End-to-end: with only device_identities supplied via MC_TENT_CONF (the
@@ -617,7 +649,7 @@ TEST(TransferEngineConfigOverrideTest,
         ASSERT_TRUE(ub::UbParams::FromConfig(config, params).ok());
         ub::UbRuntimeMode resolved = ub::UbRuntimeMode::kRcLegacy;
         ASSERT_TRUE(ub::resolveUbRuntimeMode(params, resolved).ok());
-        EXPECT_EQ(resolved, ub::UbRuntimeMode::kRmLegacy);
+        EXPECT_EQ(resolved, ub::UbRuntimeMode::kRmUnPooled);
     }
     {
         EnvVarGuard conf_guard("MC_TENT_CONF", identities);
@@ -627,7 +659,7 @@ TEST(TransferEngineConfigOverrideTest,
 
         ub::UbParams params;
         ASSERT_TRUE(ub::UbParams::FromConfig(config, params).ok());
-        ub::UbRuntimeMode resolved = ub::UbRuntimeMode::kRmLegacy;
+        ub::UbRuntimeMode resolved = ub::UbRuntimeMode::kRmUnPooled;
         ASSERT_TRUE(ub::resolveUbRuntimeMode(params, resolved).ok());
         EXPECT_EQ(resolved, ub::UbRuntimeMode::kRcLegacy);
     }

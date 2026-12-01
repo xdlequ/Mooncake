@@ -129,7 +129,7 @@ Status UbEndpoint::resetAndUnbindLocked() {
         // referenced by hardware. Keep this Jetty intact for a retry.
         if (!reset_status.ok()) continue;
         jetty_reset_ok_[index] = true;
-        // RM Legacy never calls bindJetty/unbindJetty: WRs reference explicit
+        // No RM form ever calls bindJetty/unbindJetty: WRs reference explicit
         // imported targets instead of a bound remote Jetty. RESET remains part
         // of the accepted provider delete contract for this Jetty.
         if (!rmMode()) {
@@ -141,7 +141,7 @@ Status UbEndpoint::resetAndUnbindLocked() {
 
 Status UbEndpoint::unimportTargetsLocked(bool retry_retained) {
     Status first_error = Status::OK();
-    // Pooled rm_pool (C04 / v3): the shared imports are owned by the Context
+    // Pooled RM (C04 / v3): the shared imports are owned by the Context
     // registry, which reclaims an entry once it is retired and its last
     // reference drops (Context shutdown retires every entry). This endpoint
     // only drops its own references here.
@@ -194,7 +194,7 @@ Status UbEndpoint::deleteJettysLocked() {
         }
         if (pool && index - 1 < jetty_reset_ok_.size() &&
             jetty_reset_ok_[index - 1]) {
-            // Simple Jetty reuse (RM Legacy only): a Jetty whose RESET
+            // Simple Jetty reuse (unpooled RM only): a Jetty whose RESET
             // succeeded is proven drained, so it returns to the context pool
             // instead of being deleted. A future incarnation re-leasing it
             // posts new WRs with its own imported targets, so the old
@@ -298,7 +298,7 @@ Status UbEndpoint::prepare() {
                                     "device capability" LOC_MARK));
     }
 
-    // rm_pool receive side (C04 / C05.1): one LocalPortTarget per configured
+    // Pooled RM receive side (C04 / C05.1): one LocalPortTarget per configured
     // port, shared by every endpoint of this Context. The endpoint references
     // it instead of creating its own native Jetties; posting always leases a
     // Context pool member, so this target is never used as a send Jetty.
@@ -334,7 +334,7 @@ Status UbEndpoint::prepare() {
         return Status::OK();
     }
 
-    // Simple send-Jetty reuse (RM Legacy only): lease the whole set from the
+    // Simple send-Jetty reuse (unpooled RM only): lease the whole set from the
     // context pool when attached. Acquisition is atomic — on failure this
     // incarnation holds nothing, so failLocked() has no Jetties to clean up.
     if (auto pool = context_->jettyPool()) {
@@ -394,7 +394,7 @@ Status UbEndpoint::bind(const UbBootstrapDesc& peer) {
     std::lock_guard<std::mutex> lock(lifecycle_mutex_);
     if (rmMode()) {
         return Status::InvalidArgument(
-            "RM Legacy endpoints must use bindRm, not RC bind" LOC_MARK);
+            "RM endpoints must use bindRm, not RC bind" LOC_MARK);
     }
     const State current = state_.load(std::memory_order_relaxed);
     if (current == State::kReady) {
@@ -440,7 +440,7 @@ Status UbEndpoint::bind(const UbBootstrapDesc& peer) {
                 "Peer UB bootstrap contains a zero Jetty ID" LOC_MARK));
         }
         if (rmMode()) {
-            // RM Legacy: a local Jetty is never bound to a remote one; the WR
+            // Unpooled RM: a local Jetty is never bound to a remote one; the WR
             // carries its target per post (see rmTarget()). The peer
             // descriptor is still validated above and kept as the target
             // identity, so the pooled path can post through a leased member.
@@ -692,7 +692,7 @@ Status UbEndpoint::makeBootstrapDesc(const std::string& segment_name,
     std::lock_guard<std::mutex> lock(lifecycle_mutex_);
     if (rmMode()) {
         return Status::InvalidArgument(
-            "RM Legacy endpoints must use makeBootstrapDescV2" LOC_MARK);
+            "RM endpoints must use makeBootstrapDescV2" LOC_MARK);
     }
     const State current = state_.load(std::memory_order_relaxed);
     if (current != State::kPrepared && current != State::kReady) {

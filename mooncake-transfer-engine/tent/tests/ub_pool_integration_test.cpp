@@ -144,7 +144,7 @@ constexpr const char* kDeviceKey = "fake0:/fake/fake0:eid0";
 // One pooled transport slice: context, buffers, segment manager, endpoint
 // store, workers - everything a real install would build, minus the transport
 // facade. The pool is attached directly, which is exactly what
-// UbTransport::install does for runtime_profile=rm_pool.
+// UbTransport::install does for the pooled RM runtime.
 class PooledDataPath {
    public:
     explicit PooledDataPath(
@@ -259,8 +259,9 @@ class PooledDataPath {
         // behavior but not what these interleaving tests pin.
         params.max_retries = 0;
         params.slice_timeout_ms = slice_timeout_ms_;
-        params.runtime_profile =
-            rm_mode_ ? UbRuntimeProfile::kRmPool : UbRuntimeProfile::kRcLegacy;
+        params.trans_mode =
+            rm_mode_ ? UbTransportMode::kRm : UbTransportMode::kRc;
+        params.jetty_pool.enable = rm_mode_;
         params.task_max_inflight_attempts = task_k_;
         params.queue_budget = queue_budget_;
         params.jetty_pool.business_desired_serving =
@@ -1168,7 +1169,7 @@ TEST(UbPoolIntegrationTest, DrainQuarantinesFailedDeletesAndReleasesBudget) {
 }
 
 // W3 review B3: makeBootstrapDesc must advertise the transport mode, otherwise
-// an RM peer rejects an RM endpoint (and vice versa) and rm_pool never becomes
+// an RM peer rejects an RM endpoint (and vice versa) and pooled RM never becomes
 // ready. This pins the exact round-trip: our own descriptor must be bindable.
 TEST(UbPoolIntegrationTest, BootstrapAdvertisesTransportModeAndBindRoundTrips) {
     auto adapter = std::make_shared<FakeUrmaAdapter>(fakeDevice());
@@ -1245,7 +1246,7 @@ TEST(UbPoolIntegrationTest, RmTargetSlotFollowsThePostingLane) {
     EXPECT_TRUE(path.stop());
 }
 
-// Regression for the rm_pool install failure observed on a real device:
+// Regression for the pooled RM install failure observed on a real device:
 // max_jetty_per_device=0 derived the budget as the device's own limit, and
 // NativeBudget::configure() then rejected (limit + reserve) > limit, so the UB
 // transport was skipped entirely ("UB native budget exceeds the verified

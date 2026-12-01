@@ -315,7 +315,7 @@ class FakeUrmaAdapter final : public UrmaAdapter {
             return Status::InvalidArgument("bad Jetty");
         if (fake->rmMode()) {
             return Status::InvalidArgument(
-                "RM Legacy Jettys never bind a remote Jetty");
+                "unpooled RM Jettys never bind a remote Jetty");
         }
         bind_jetty_calls_.fetch_add(1, std::memory_order_relaxed);
         fake->bind();
@@ -1667,7 +1667,6 @@ TEST(UbNativeDataPathTest, UbTransportRejectsPooledRmBeforeNativeAllocation) {
     // resource is allocated.
     auto config = std::make_shared<Config>();
     config->set("transports/ub/enable", true);
-    config->set("transports/ub/runtime_profile", "rm_pool");
     config->set("transports/ub/trans_mode", "rm");
     config->set("transports/ub/jetty_pool/enable", true);
     config->set("transports/ub/probe/enabled", true);
@@ -1910,7 +1909,7 @@ TEST(UbNativeDataPathTest, UbTransportRunsSelfReadWriteOverNativeControlPlane) {
 }
 
 // ---------------------------------------------------------------------------
-// RM Legacy: mode admission, bootstrap v2 handshake, imported targets and the
+// unpooled RM: mode admission, bootstrap v2 handshake, imported targets and the
 // single-WR data plane.
 // ---------------------------------------------------------------------------
 
@@ -2012,7 +2011,7 @@ TEST(UbRmLegacyTest, EndpointProducesV2AndImportsPeerTargets) {
     ASSERT_TRUE(endpoint->bindRm(peer, expected).ok());
     EXPECT_EQ(endpoint->importedTargetCount(), 1U);
     EXPECT_EQ(adapter->bindJettyCalls(), 0U)
-        << "RM Legacy must never call bindJetty";
+        << "unpooled RM must never call bindJetty";
     EXPECT_TRUE(endpoint->rmTarget(0) != nullptr);
 
     // Idempotent re-bind of the same peer descriptor is accepted and must
@@ -2552,7 +2551,6 @@ TEST(UbRmLegacyTest, RmInstallGateFailsClosedWithoutRmCapabilities) {
 
     auto config = std::make_shared<Config>();
     config->set("transports/ub/enable", true);
-    config->set("transports/ub/runtime_profile", "rm_legacy");
     config->set("transports/ub/trans_mode", "rm");
     setPhysicalOnlyIdentity(*config, device);
 
@@ -2582,7 +2580,6 @@ TEST(UbRmLegacyTest, RmInstallWithOnlyBondingDeviceNamesItInFailure) {
 
     auto config = std::make_shared<Config>();
     config->set("transports/ub/enable", true);
-    config->set("transports/ub/runtime_profile", "rm_legacy");
     config->set("transports/ub/trans_mode", "rm");
     setDeviceIdentity(*config, device, "bonding");
 
@@ -2625,7 +2622,6 @@ TEST(UbRmLegacyTest, TransportRunsSelfReadWriteWithExplicitRmTargets) {
 
     auto config = std::make_shared<Config>();
     config->set("transports/ub/enable", true);
-    config->set("transports/ub/runtime_profile", "rm_legacy");
     config->set("transports/ub/trans_mode", "rm");
     config->set("transports/ub/worker_count", 1);
     config->set("transports/ub/poller_count", 1);
@@ -2707,7 +2703,7 @@ TEST(UbRmLegacyTest, TransportRunsSelfReadWriteWithExplicitRmTargets) {
     EXPECT_GE(adapter->rmPostCalls(), 1U)
         << "the RM data plane must post with an explicit target";
     EXPECT_EQ(adapter->bindJettyCalls(), 0U)
-        << "RM Legacy posts must not rely on bound remote Jettys";
+        << "unpooled RM posts must not rely on bound remote Jettys";
     ASSERT_FALSE(adapter->importedIds().empty());
     EXPECT_EQ(adapter->lastPostedTargetId(), adapter->importedIds().front());
 
@@ -2757,7 +2753,6 @@ TEST(UbRmLegacyTest, TransportRunsSelfReadWriteWithPooledJettys) {
 
     auto config = std::make_shared<Config>();
     config->set("transports/ub/enable", true);
-    config->set("transports/ub/runtime_profile", "rm_legacy");
     config->set("transports/ub/trans_mode", "rm");
     config->set("transports/ub/worker_count", 1);
     config->set("transports/ub/poller_count", 1);
@@ -2827,7 +2822,7 @@ TEST(UbRmLegacyTest, TransportRunsSelfReadWriteWithPooledJettys) {
     EXPECT_GE(adapter->rmPostCalls(), 1U)
         << "the RM data plane must post with an explicit target";
     EXPECT_EQ(adapter->bindJettyCalls(), 0U)
-        << "RM Legacy posts must not rely on bound remote Jettys";
+        << "unpooled RM posts must not rely on bound remote Jettys";
 
     // The pool is attached by install: the two Jettys of the single endpoint
     // are created exactly once and never deleted while the endpoint lives.
@@ -2868,7 +2863,6 @@ TEST(UbRmLegacyTest, NotAcceptedPostRollsBackAndRetriesAsNewAttempt) {
 
     auto config = std::make_shared<Config>();
     config->set("transports/ub/enable", true);
-    config->set("transports/ub/runtime_profile", "rm_legacy");
     config->set("transports/ub/trans_mode", "rm");
     config->set("transports/ub/worker_count", 1);
     config->set("transports/ub/poller_count", 1);
@@ -2968,7 +2962,6 @@ TEST(UbRmLegacyTest, UnknownPostAcceptanceNeverReplaysAndFenceSettles) {
 
     auto config = std::make_shared<Config>();
     config->set("transports/ub/enable", true);
-    config->set("transports/ub/runtime_profile", "rm_legacy");
     config->set("transports/ub/trans_mode", "rm");
     config->set("transports/ub/worker_count", 1);
     config->set("transports/ub/poller_count", 1);
@@ -3042,7 +3035,7 @@ TEST(UbRmLegacyTest, UnknownPostAcceptanceNeverReplaysAndFenceSettles) {
     EXPECT_TRUE(transport.uninstall().ok());
 }
 
-// rm_pool full-link wiring: the config gate opens for a well-formed pooled
+// pooled RM full-link wiring: the config gate opens for a well-formed pooled
 // profile, install attaches one SendJettyPool per context plus the admission
 // ledgers, and the data path leases/returns pooled members end to end
 // (C01/C05/C06, INV16 opened for this install generation).
@@ -3050,7 +3043,6 @@ TEST(UbRmPoolTest, RuntimeGateOpensAndStaysFailClosedOnMissingGuards) {
     auto device = rmCapableDevice();
     auto config = std::make_shared<Config>();
     config->set("transports/ub/enable", true);
-    config->set("transports/ub/runtime_profile", "rm_pool");
     config->set("transports/ub/trans_mode", "rm");
     config->set("transports/ub/jetty_pool/enable", true);
     config->set("transports/ub/probe/enabled", true);
@@ -3059,13 +3051,12 @@ TEST(UbRmPoolTest, RuntimeGateOpensAndStaysFailClosedOnMissingGuards) {
     ASSERT_TRUE(UbParams::FromConfig(*config, params).ok());
     UbRuntimeMode mode = UbRuntimeMode::kRcLegacy;
     ASSERT_TRUE(resolveUbRuntimeMode(params, mode).ok());
-    EXPECT_EQ(mode, UbRuntimeMode::kPooledRm);
+    EXPECT_EQ(mode, UbRuntimeMode::kRmPooled);
 
     // Without physical_only the pooled profile fails closed: it never falls
     // back to name-based device classification.
     auto loose_config = std::make_shared<Config>();
     loose_config->set("transports/ub/enable", true);
-    loose_config->set("transports/ub/runtime_profile", "rm_pool");
     loose_config->set("transports/ub/trans_mode", "rm");
     loose_config->set("transports/ub/jetty_pool/enable", true);
     loose_config->set("transports/ub/probe/enabled", true);
@@ -3103,7 +3094,6 @@ TEST(UbRmPoolTest, TransportRunsSelfReadWriteThroughPooledSendPool) {
 
     auto config = std::make_shared<Config>();
     config->set("transports/ub/enable", true);
-    config->set("transports/ub/runtime_profile", "rm_pool");
     config->set("transports/ub/trans_mode", "rm");
     config->set("transports/ub/worker_count", 1);
     config->set("transports/ub/poller_count", 1);
@@ -3274,7 +3264,6 @@ TEST(UbRmPoolTest, PooledSendPublishesAndChargesPathVersion) {
 
     auto config = std::make_shared<Config>();
     config->set("transports/ub/enable", true);
-    config->set("transports/ub/runtime_profile", "rm_pool");
     config->set("transports/ub/trans_mode", "rm");
     config->set("transports/ub/worker_count", 1);
     config->set("transports/ub/max_endpoints", 16);
@@ -3436,7 +3425,6 @@ TEST(UbRmPoolTest, PooledAttemptPostsExactlyOneWrPerAttempt) {
 
     auto config = std::make_shared<Config>();
     config->set("transports/ub/enable", true);
-    config->set("transports/ub/runtime_profile", "rm_pool");
     config->set("transports/ub/trans_mode", "rm");
     config->set("transports/ub/worker_count", 1);
     config->set("transports/ub/poller_count", 1);
@@ -3545,7 +3533,6 @@ TEST(UbRmPoolTest, PooledZeroAcceptRollsBackAdmissionAndRetriesSameMember) {
 
     auto config = std::make_shared<Config>();
     config->set("transports/ub/enable", true);
-    config->set("transports/ub/runtime_profile", "rm_pool");
     config->set("transports/ub/trans_mode", "rm");
     config->set("transports/ub/worker_count", 1);
     config->set("transports/ub/poller_count", 1);
@@ -3663,7 +3650,6 @@ TEST(UbRmPoolTest, PooledTaskPermitMissDefersWithoutRetryCharge) {
 
     auto config = std::make_shared<Config>();
     config->set("transports/ub/enable", true);
-    config->set("transports/ub/runtime_profile", "rm_pool");
     config->set("transports/ub/trans_mode", "rm");
     config->set("transports/ub/worker_count", 1);
     config->set("transports/ub/poller_count", 1);
@@ -3787,7 +3773,6 @@ TEST(UbRmPoolTest, PooledMemberRetiresAfterCqeError) {
 
     auto config = std::make_shared<Config>();
     config->set("transports/ub/enable", true);
-    config->set("transports/ub/runtime_profile", "rm_pool");
     config->set("transports/ub/trans_mode", "rm");
     config->set("transports/ub/worker_count", 1);
     config->set("transports/ub/poller_count", 1);
@@ -3922,7 +3907,6 @@ static void runPooledLengthMismatchCase(int32_t delta) {
 
     auto config = std::make_shared<Config>();
     config->set("transports/ub/enable", true);
-    config->set("transports/ub/runtime_profile", "rm_pool");
     config->set("transports/ub/trans_mode", "rm");
     config->set("transports/ub/worker_count", 1);
     config->set("transports/ub/poller_count", 1);
@@ -4068,7 +4052,6 @@ static void runPooledZeroLengthReportCase(bool strict_contract) {
 
     auto config = std::make_shared<Config>();
     config->set("transports/ub/enable", true);
-    config->set("transports/ub/runtime_profile", "rm_pool");
     config->set("transports/ub/trans_mode", "rm");
     config->set("transports/ub/worker_count", 1);
     config->set("transports/ub/poller_count", 1);
@@ -4206,7 +4189,6 @@ TEST(UbRmPoolTest, PooledInstallFailsClosedWithoutVerifiableAsyncDrain) {
 
     auto config = std::make_shared<Config>();
     config->set("transports/ub/enable", true);
-    config->set("transports/ub/runtime_profile", "rm_pool");
     config->set("transports/ub/trans_mode", "rm");
     config->set("transports/ub/worker_count", 1);
     config->set("transports/ub/poller_count", 1);
@@ -4263,7 +4245,6 @@ TEST(UbRmPoolTest, PooledZeroAcceptContradictedByRealCqeRetiresMember) {
 
     auto config = std::make_shared<Config>();
     config->set("transports/ub/enable", true);
-    config->set("transports/ub/runtime_profile", "rm_pool");
     config->set("transports/ub/trans_mode", "rm");
     config->set("transports/ub/worker_count", 1);
     config->set("transports/ub/poller_count", 1);
@@ -4392,7 +4373,6 @@ TEST(UbRmPoolTest, BackgroundRefillTopsUpKnownPoolKey) {
 
     auto config = std::make_shared<Config>();
     config->set("transports/ub/enable", true);
-    config->set("transports/ub/runtime_profile", "rm_pool");
     config->set("transports/ub/trans_mode", "rm");
     config->set("transports/ub/worker_count", 1);
     config->set("transports/ub/poller_count", 1);
@@ -4536,7 +4516,6 @@ TEST(UbRmPoolTest, PerContextProfilesKeepHeterogeneousPriorityAndMask) {
 
     auto config = std::make_shared<Config>();
     config->set("transports/ub/enable", true);
-    config->set("transports/ub/runtime_profile", "rm_pool");
     config->set("transports/ub/trans_mode", "rm");
     config->set("transports/ub/worker_count", 1);
     config->set("transports/ub/poller_count", 1);
@@ -4657,14 +4636,13 @@ TEST(UbRmPoolTest, PerContextProfilesKeepHeterogeneousPriorityAndMask) {
     EXPECT_EQ(adapter->deleteJettyCalls(), adapter->createJettyCalls());
 }
 
-// B-11 / C05.1 node-level receive-target quota: frozen at rm_pool install and
+// B-11 / C05.1 node-level receive-target quota: frozen at pooled RM install and
 // checked before any native allocation. helper keeps the two quota cases from
 // drifting apart.
 std::shared_ptr<Config> rmPoolNodeQuotaConfig(
     const std::vector<DeviceInfo>& devices, uint32_t max_target_jetties) {
     auto config = std::make_shared<Config>();
     config->set("transports/ub/enable", true);
-    config->set("transports/ub/runtime_profile", "rm_pool");
     config->set("transports/ub/trans_mode", "rm");
     config->set("transports/ub/worker_count", 1);
     config->set("transports/ub/poller_count", 1);

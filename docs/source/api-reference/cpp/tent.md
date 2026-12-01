@@ -129,7 +129,8 @@ identity only, not unregister lifetime safety.
 
 ### UB Node Target Jetty Quota
 
-The pooled UB RM runtime (`transports/ub/runtime_profile` = `"rm_pool"`) caps
+The pooled UB RM runtime (`transports/ub/trans_mode` = `"rm"` with
+`transports/ub/jetty_pool/enable` = `true`) caps
 the receive-side target native Jetties of one node with
 `transports/ub/max_target_jetties_per_node`. The cap covers every sender,
 Context, device/EID, Engine and resource generation on the node. Send-pool

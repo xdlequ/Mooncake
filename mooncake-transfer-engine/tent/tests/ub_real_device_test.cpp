@@ -168,7 +168,7 @@ TEST_F(UbRealDeviceTest, RealAdapterInitializesAndDiscoversActiveDevices) {
         << "a node with /sys/class/ubcore must enumerate at least one URMA "
            "device";
 
-    // RM Legacy only selects devices with at least one active port; require
+    // unpooled RM only selects devices with at least one active port; require
     // the discovered set to contain such a device, otherwise every RM test
     // would fail for an environmental reason.
     for (const auto& device : discovered_) {
@@ -194,7 +194,7 @@ TEST_F(UbRealDeviceTest, RealAdapterInitializesAndDiscoversActiveDevices) {
     EXPECT_TRUE(adapter_->shutdown().ok());
 }
 
-// RM Legacy Jetty lifecycle over the real adapter: open a context on the
+// unpooled RM Jetty lifecycle over the real adapter: open a context on the
 // first active RM-capable physical device, create a JFC and an RM Jetty,
 // exercise reset/delete and verify every handle is released before shutdown.
 TEST_F(UbRealDeviceTest, RmLegacyJettyLifecycleOverRealUrma) {
@@ -228,7 +228,7 @@ TEST_F(UbRealDeviceTest, RmLegacyJettyLifecycleOverRealUrma) {
     EXPECT_TRUE(adapter_->shutdown().ok());
 }
 
-// Full-stack RM Legacy self read/write over the real adapter: install a
+// Full-stack unpooled RM self read/write over the real adapter: install a
 // UbTransport on top of the really discovered device (shared adapter, real
 // RealUrmaAdapter underneath), register local buffers, bootstrap against the
 // local segment through the loopback control plane and complete one RM WRITE
@@ -261,7 +261,6 @@ TEST_F(UbRealDeviceTest, RmLegacySelfReadWriteOverRealUrma) {
 
     auto config = std::make_shared<Config>();
     config->set("transports/ub/enable", true);
-    config->set("transports/ub/runtime_profile", "rm_legacy");
     config->set("transports/ub/trans_mode", "rm");
     config->set("transports/ub/worker_count", 1);
     config->set("transports/ub/poller_count", 1);

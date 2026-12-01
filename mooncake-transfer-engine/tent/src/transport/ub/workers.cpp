@@ -150,7 +150,7 @@ struct UbWorkers::BusinessRecord {
     bool attempt_slot_held{false};
     // C04: the path-registry load charge this WR holds. Move-only and released
     // on destruction, i.e. at the same point as the quota release in
-    // onOwners(). Invalid on RC / RM Legacy, where PathLoadLedger is used.
+    // onOwners(). Invalid on RC / unpooled RM, where PathLoadLedger is used.
     UbPathLoadCharge path_charge;
 };
 
@@ -2017,8 +2017,8 @@ Status UbWorkers::chooseAndResolveEndpoint(
     // then read the registry snapshot back: it is the authoritative source of
     // path in-flight pressure and aggregated imported-target pressure, and a
     // path that is paused / faulted / superseded is no longer selectable.
-    // RC, RM Legacy and pool-less transports keep path_registry_ == nullptr and
-    // skip this block entirely.
+    // RC, unpooled RM and pool-less transports keep path_registry_ ==
+    // nullptr and skip this block entirely.
     bool path_registry_screened_out = false;
     if (path_registry_ != nullptr && !candidates.empty()) {
         for (auto& candidate : candidates) {
@@ -2594,7 +2594,7 @@ void UbWorkers::postLegacy(const PendingSlice& pending, size_t worker_index,
 
     WorkRequest work =
         makeWorkRequest(pending, record->core.token, local, remote);
-    // RM Legacy: one slice attempt is one native WR that must reference the
+    // Unpooled RM: one slice attempt is one native WR that must reference the
     // imported target positional with this Jetty; the target is never
     // substituted by a bound remote Jetty.
     const bool rm_endpoint = endpoint->rmMode();
@@ -2914,7 +2914,7 @@ void UbWorkers::processPendingPooled(
         gate_ctx_.stats.record_published.fetch_add(1,
                                                    std::memory_order_relaxed);
         // The registry charge already accounts for this WR; only the legacy
-        // ledger paths (RC / RM Legacy / pool-less) double-entry here.
+        // ledger paths (RC / unpooled RM / pool-less) double-entry here.
         if (!record->path_charge.valid()) path_load_.onPublish(path, length);
 
         const auto member = record->lease.member();

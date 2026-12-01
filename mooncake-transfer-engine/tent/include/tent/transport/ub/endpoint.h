@@ -80,10 +80,10 @@ class UbEndpoint final : public std::enable_shared_from_this<UbEndpoint> {
 
     // Binds each local Jetty to the peer EID and the corresponding peer Jetty
     // ID. The bootstrap must describe exactly one peer Jetty per local Jetty.
-    // RC-only: RM Legacy endpoints use bindRm() instead.
+    // RC-only: unpooled RM endpoints use bindRm() instead.
     Status bind(const UbBootstrapDesc& peer);
 
-    // RM Legacy handshake (consumer side). Validates the peer's v2 descriptor
+    // Unpooled RM handshake (consumer side). Validates the peer's v2 descriptor
     // against trusted metadata, applies generation compare-and-commit
     // semantics, and imports the peer targets owned by this endpoint
     // incarnation. Never calls bindJetty/unbindJetty. A failed import rolls
@@ -99,7 +99,7 @@ class UbEndpoint final : public std::enable_shared_from_this<UbEndpoint> {
                              uint64_t segment_generation,
                              UbBootstrapDesc& output) const;
 
-    // RM Legacy producer side: builds the local v2 descriptor with one RM
+    // Unpooled RM producer side: builds the local v2 descriptor with one RM
     // target per local Jetty. node_incarnation and topology_epoch come from
     // the transport's trusted local state; context_incarnation is taken from
     // this endpoint's context.
@@ -162,10 +162,10 @@ class UbEndpoint final : public std::enable_shared_from_this<UbEndpoint> {
     [[nodiscard]] const JettyOptions& jettyOptions() const noexcept {
         return jetty_options_;
     }
-    // RM Legacy and rm_pool both run the RM transport profile; RM endpoints
+    // Both RM runtime forms run the RM transport profile; RM endpoints
     // never bind a local Jetty and every WR carries its own imported target.
     // The canonical test is the native `trans_mode`, which is set for both RM
-    // runtime profiles, not `transport_mode`, which only rm_pool sets.
+    // runtime forms, not `transport_mode`, which only the pooled runtime sets.
     [[nodiscard]] bool rmMode() const noexcept {
         return jetty_options_.trans_mode == kUrmaTransportModeRm;
     }
@@ -175,9 +175,9 @@ class UbEndpoint final : public std::enable_shared_from_this<UbEndpoint> {
     // retirement.
     [[nodiscard]] RemoteTargetPtr rmTarget(size_t jetty_index) const;
     [[nodiscard]] size_t importedTargetCount() const;
-    // Pooled rm_pool send side: the shared imported target identity for one
+    // Pooled RM send side: the shared imported target identity for one
     // slot plus its content fingerprint. False when this endpoint is not using
-    // the v3 import registry (RM Legacy) or holds no import. Workers use this
+    // the v3 import registry (unpooled RM) or holds no import. Workers use this
     // to publish the path version that the WR will reference.
     [[nodiscard]] bool pooledImportedTarget(size_t slot,
                                             UbImportedTargetKey& key,
@@ -228,17 +228,18 @@ class UbEndpoint final : public std::enable_shared_from_this<UbEndpoint> {
     // (RESET succeeded). Only Jettys with a fresh true entry may return to
     // the context send-Jetty pool in deleteJettysLocked().
     std::vector<bool> jetty_reset_ok_;
-    // RM Legacy imported peer targets, positional with jetties_. Owned by
+    // Unpooled RM imported peer targets, positional with jetties_. Owned by
     // this endpoint incarnation from a successful bindRm() until retirement
     // has fenced and deleted every Jetty.
     std::vector<RemoteTargetPtr> imported_targets_;
-    // Pooled rm_pool receive side (C04 / C05.1): one shared target per port,
+    // Pooled RM receive side (C04 / C05.1): one shared target per port,
     // owned by the Context registry. When valid, jetties_ stays empty and the
     // descriptor advertises the shared target once.
     std::shared_ptr<UbLocalPortTargetRegistry> local_target_registry_;
     UbLocalPortTargetRef local_target_ref_;
-    // Pooled rm_pool send side (C04 / v3): shared imports owned by the Context
-    // registry. Positional with the peer descriptor; empty on the legacy path.
+    // Pooled RM send side (C04 / v3): shared imports owned by the Context
+    // registry. Positional with the peer descriptor; empty on the unpooled
+    // path.
     std::shared_ptr<UbImportedTargetRegistry> imported_target_registry_;
     std::vector<UbImportedTargetRef> imported_target_refs_;
     UbBootstrapDesc peer_;

@@ -50,7 +50,7 @@ Status decodeUbDeviceMetadata(const std::string& attrs_json, DeviceInfo& out);
 // and kind. Devices with incomplete identity fields are skipped; the call
 // fails closed when no complete identity exists. Collected identities are
 // stamped PHYSICAL, matching the manual generator
-// (generate_rm_legacy_config.py); the RM capability gate at install time
+// (generate_rm_config.py); the RM capability gate at install time
 // still verifies every selected device before any native resource is
 // created.
 Status collectLocalDeviceIdentities(const std::vector<DeviceInfo>& discovered,
@@ -59,7 +59,7 @@ Status collectLocalDeviceIdentities(const std::vector<DeviceInfo>& discovered,
 
 // Serializes identities into the transports/ub/device_identities JSON array
 // schema (the exact layout manual configuration and
-// generate_rm_legacy_config.py produce), so injected records stay readable
+// generate_rm_config.py produce), so injected records stay readable
 // by the existing UbParams::FromConfig path without any code change there.
 nlohmann::json deviceIdentitiesToJson(
     const std::vector<DeviceIdentity>& identities);

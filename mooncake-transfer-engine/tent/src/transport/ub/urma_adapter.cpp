@@ -490,7 +490,7 @@ class RealJfc final : public Jfc {
         receiver_cfg.depth = options.receiver_depth;
         receiver_cfg.flag.bs.tag_matching = 0;
         // The receive-side JFR transport mode follows the same predicate, so a
-        // probe JFC (transport_mode=RM only) and an RM Legacy JFC
+        // probe JFC (transport_mode=RM only) and an unpooled RM JFC
         // (trans_mode=RM only) both create an RM receiver. The static_asserts
         // above pin the TENT constants to the UMDK enum values.
         receiver_cfg.trans_mode = static_cast<urma_transport_mode_t>(
@@ -776,9 +776,10 @@ class RealJetty final : public Jetty {
         }
         urma_jetty_cfg_t config{};
         // RM is selected natively by trans_mode, which both RM runtime
-        // profiles set; transport_mode is the adapter-level spelling and is
-        // set by rm_pool and by the probe path. Normalize both spellings so an
-        // RM Legacy JFS, an rm_pool JFS and a probe JFS all get the same
+        // forms set; transport_mode is the adapter-level spelling and is
+        // set by the pooled RM runtime and by the probe path. Normalize both
+        // spellings so an unpooled RM JFS, a pooled RM JFS and a probe JFS all
+        // get the same
         // native mode, the RM JFS profile (max_rsge/err_timeout), cached
         // target release on unbind/close, and no bind requirement.
         reliable_message_ = isReliableMessage(options);
@@ -852,11 +853,11 @@ class RealJetty final : public Jetty {
     urma_jetty_t* native() const noexcept { return native_; }
     urma_target_jetty_t* remote() const noexcept { return remote_; }
     bool reliableMessage() const noexcept { return reliable_message_; }
-    // RM Legacy never binds a remote Jetty: each WR carries its own imported
+    // No RM form ever binds a remote Jetty: each WR carries its own imported
     // target, so an unbound RM JFS is still postable. RC keeps requiring a
     // completed bind. Gate on the normalized native mode (reliable_message_),
-    // not on rm_mode_: the probe Jetty is natively RM without being RM Legacy
-    // business, and an RM Legacy JFS sets only trans_mode.
+    // not on rm_mode_: the probe Jetty is natively RM without being RM
+    // business, and an unpooled RM JFS sets only trans_mode.
     bool postable() const noexcept {
         return isJettyPostable(reliable_message_, state_ == State::CREATED,
                                state_ == State::BOUND);
@@ -908,7 +909,7 @@ class RealJetty final : public Jetty {
         }
         if (rm_mode_) {
             return Status::InvalidArgument(
-                "RM Legacy Jetties never bind a remote Jetty; every RM work "
+                "RM Jetties never bind a remote Jetty; every RM work "
                 "request carries an explicit imported target");
         }
         if (state_ == State::RESET) {
@@ -2165,7 +2166,7 @@ class RealUrmaAdapter final : public UrmaAdapter {
                                    ? URMA_OPC_READ
                                    : URMA_OPC_WRITE;
             native.wr.flag.bs.complete_enable = 1;
-            // RM Legacy uses this WR's explicit imported target; RC keeps
+            // Unpooled RM uses this WR's explicit imported target; RC keeps
             // the bound remote Jetty.
             native.wr.tjetty = rm_mode ? request_target : real_jetty->remote();
             native.wr.user_ctx = request.token;

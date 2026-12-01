@@ -1,7 +1,7 @@
 // Copyright 2026 KVCache.AI
 // SPDX-License-Identifier: Apache-2.0
 //
-// Software-only acceptance tests for the pooled rm_pool core components:
+// Software-only acceptance tests for the pooled RM core components:
 //   - NativeBudget (C05): device-level full-role budget ledger
 //   - JfcCreditLedger (C05/C06): admission tickets
 //   - SendJettyPool (C06): per-attempt exclusive LIFO pool with JFC credit
@@ -1581,7 +1581,6 @@ TEST(UbParamsPooledTest, ParsesDeclaredProbeTopologyAndRejectsBadEdges) {
     ASSERT_TRUE(parseUbParams(R"({
         "transports": {
             "ub": {
-                "runtime_profile": "rm_legacy",
                 "trans_mode": "rm",
                 "probe": {
                     "enabled": true,
@@ -1619,7 +1618,7 @@ TEST(UbParamsPooledTest, ParsesDeclaredProbeTopologyAndRejectsBadEdges) {
     // Bare-string local port: id == bind.
     ASSERT_TRUE(parseUbParams(R"({
         "transports": {"ub": {
-            "runtime_profile": "rm_legacy", "trans_mode": "rm",
+            "trans_mode": "rm",
             "probe": {
                 "enabled": true, "provider": "standalone",
                 "local_ports": ["P0"],
@@ -1637,7 +1636,7 @@ TEST(UbParamsPooledTest, ParsesDeclaredProbeTopologyAndRejectsBadEdges) {
     // The removed shape ({local: [peer...]}) is rejected, not reinterpreted.
     EXPECT_TRUE(parseUbParams(R"({
         "transports": {"ub": {
-            "runtime_profile": "rm_legacy", "trans_mode": "rm",
+            "trans_mode": "rm",
             "probe": {
                 "enabled": true, "provider": "standalone",
                 "local_ports": ["P0"],
@@ -1661,7 +1660,7 @@ TEST(UbParamsPooledTest, ParsesDeclaredProbeTopologyAndRejectsBadEdges) {
     // An edge to an undeclared local port is fail-closed.
     EXPECT_TRUE(parseUbParams(R"({
         "transports": {"ub": {
-            "runtime_profile": "rm_legacy", "trans_mode": "rm",
+            "trans_mode": "rm",
             "probe": {
                 "enabled": true, "provider": "standalone",
                 "local_ports": ["P0"],
@@ -1678,7 +1677,7 @@ TEST(UbParamsPooledTest, ParsesDeclaredProbeTopologyAndRejectsBadEdges) {
     // Duplicate remote id in one local list is rejected.
     EXPECT_TRUE(parseUbParams(R"({
         "transports": {"ub": {
-            "runtime_profile": "rm_legacy", "trans_mode": "rm",
+            "trans_mode": "rm",
             "probe": {
                 "enabled": true, "provider": "standalone",
                 "local_ports": ["P0"],
@@ -1696,7 +1695,7 @@ TEST(UbParamsPooledTest, ParsesDeclaredProbeTopologyAndRejectsBadEdges) {
     // provider, cannot form a mapping and is rejected.
     EXPECT_TRUE(parseUbParams(R"({
         "transports": {"ub": {
-            "runtime_profile": "rm_legacy", "trans_mode": "rm",
+            "trans_mode": "rm",
             "probe": {
                 "local_ports": ["P0"],
                 "peers": {"peer-a": {"ports": [
@@ -1710,7 +1709,7 @@ TEST(UbParamsPooledTest, ParsesDeclaredProbeTopologyAndRejectsBadEdges) {
                     .IsInvalidArgument());
     EXPECT_TRUE(parseUbParams(R"({
         "transports": {"ub": {
-            "runtime_profile": "rm_legacy", "trans_mode": "rm",
+            "trans_mode": "rm",
             "probe": {
                 "enabled": true, "provider": "pool",
                 "local_ports": ["P0"],
@@ -1825,7 +1824,7 @@ TEST(UbParamsPooledTest, RejectsInvalidPoolKeys) {
 }
 
 TEST(UbParamsPooledTest, PooledProfileOpensForWellFormedConfig) {
-    // The rm_pool promotion gate accepts a structurally complete
+    // The pooled RM promotion gate accepts a structurally complete
     // configuration (INV16 opened): provider/capability, native budget and
     // JFC credit gates still run during install before any pooled Jetty is
     // created.
@@ -1833,7 +1832,6 @@ TEST(UbParamsPooledTest, PooledProfileOpensForWellFormedConfig) {
     ASSERT_TRUE(parseUbParams(R"({
                         "transports": {
                             "ub": {
-                                "runtime_profile": "rm_pool",
                                 "trans_mode": "rm",
                                 "physical_only": true,
                                 "device_identities": [{
@@ -1854,7 +1852,7 @@ TEST(UbParamsPooledTest, PooledProfileOpensForWellFormedConfig) {
     UbRuntimeMode mode;
     const Status status = resolveUbRuntimeMode(params, mode);
     EXPECT_TRUE(status.ok());
-    EXPECT_EQ(mode, UbRuntimeMode::kPooledRm);
+    EXPECT_EQ(mode, UbRuntimeMode::kRmPooled);
 }
 
 // ---------------------------------------------------------------------------

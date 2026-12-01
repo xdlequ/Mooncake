@@ -85,7 +85,7 @@ bool filterAllows(const std::vector<std::string>& filter,
                filter.end();
 }
 
-// Production receive-target boundary for the pooled rm_pool path (C04 /
+// Production receive-target boundary for the pooled RM path (C04 /
 // C05.1). One native RM Jetty per configured port is created on the owning
 // Context and destruction is proven through the adapter's reset+delete
 // contract; an unproven destruction keeps the node quota slot charged.
@@ -167,7 +167,7 @@ class ContextLocalPortTargetFactory final
     std::atomic<size_t> next_jfc_{0};
 };
 
-// Production import boundary for the pooled rm_pool path (C04 / v3). Every
+// Production import boundary for the pooled RM path (C04 / v3). Every
 // native import is owned by the Context's UbImportedTargetRegistry; a failed
 // cleanup is quarantined process-wide instead of losing native ownership.
 class ContextTargetImportBroker final : public ub::UbTargetImportBroker {
@@ -349,9 +349,9 @@ struct UbTransport::Impl {
         std::unordered_map<Topology::NicID, uint32_t>& jfc_depth_by_device,
         ub::UbContextPtr& created) {
         ub::JfcOptions jfc_options;
-        const bool rm_runtime = runtime_mode == ub::UbRuntimeMode::kRmLegacy ||
-                                runtime_mode == ub::UbRuntimeMode::kPooledRm;
-        if (params.runtime_profile == ub::UbRuntimeProfile::kRmPool) {
+        const bool rm_runtime = runtime_mode != ub::UbRuntimeMode::kRcLegacy;
+        const bool rm_pooled = runtime_mode == ub::UbRuntimeMode::kRmPooled;
+        if (rm_pooled) {
             jfc_options.transport_mode = ub::JettyTransportMode::kRm;
         }
         if (rm_runtime) jfc_options.trans_mode = ub::kUrmaTransportModeRm;
@@ -370,7 +370,7 @@ struct UbTransport::Impl {
             std::make_shared<ub::UbContext>(local_nic, device, adapter);
         auto status =
             context->initialize(params.jfc_per_context, jfc_options,
-                                runtime_mode == ub::UbRuntimeMode::kPooledRm);
+                                rm_pooled);
         created = context;
         if (!status.ok()) return status;
         context_by_topology_id.emplace(local_nic, context);
@@ -448,7 +448,7 @@ struct UbTransport::Impl {
                 "UB notifications are not supported by protocol version "
                 "1" LOC_MARK));
         }
-        // RM legacy is a first-class runtime profile: the merged baseline
+        // Unpooled RM is a first-class runtime form: the merged baseline
         // carries bootstrap-v2 target import (bindRm/importRemoteTarget) and
         // the RM endpoint data path, so it no longer fails closed here. Its
         // provider/capability gates still run during install and reject an
@@ -457,8 +457,7 @@ struct UbTransport::Impl {
         auto mode_status = ub::resolveUbRuntimeMode(parsed, selected_mode);
         if (!mode_status.ok()) return abort_after_auto_import(mode_status);
         LOG(INFO) << "UB runtime selection: mode="
-                  << ub::ubRuntimeModeName(selected_mode) << " profile="
-                  << ub::ubRuntimeProfileName(parsed.runtime_profile)
+                  << ub::ubRuntimeModeName(selected_mode)
                   << " trans_mode="
                   << ub::ubTransportModeName(parsed.trans_mode)
                   << " jetty_pool=" << (parsed.jetty_pool.enable ? "on" : "off")
@@ -550,14 +549,13 @@ struct UbTransport::Impl {
             }
         }
 
-        // RM capability gate (legacy and pooled): every selectable device
+        // RM capability gate (unpooled and pooled): every selectable device
         // must be a trusted PHYSICAL device whose provider capabilities pass
         // the LocalSendProfile derivation (RM transport mode, RM/CTP support,
         // priority bind mask). The gate runs before any native resource
         // (context, JFC, Jetty) is created and fails closed; there is never a
         // silent fallback to RC or bonding.
-        const bool rm_runtime = runtime_mode == ub::UbRuntimeMode::kRmLegacy ||
-                                runtime_mode == ub::UbRuntimeMode::kPooledRm;
+        const bool rm_runtime = runtime_mode != ub::UbRuntimeMode::kRcLegacy;
         // Per-Context LocalSendProfile keyed by topology_name (C01 / G-03).
         // Each selectable device keeps its own priority/bind mask; iterating
         // the unordered_map must never collapse them into a last-value scalar
@@ -597,11 +595,11 @@ struct UbTransport::Impl {
         std::vector<std::string> skipped_names;
 
         // Node-level receive-target quota (B-11 / C05.1 / guidance 4.2.1).
-        // rm_pool only: the ledger is frozen at node install and the static
+        // Pooled RM only: the ledger is frozen at node install and the static
         // demand (one receive target per selected port) is rejected before any
-        // native allocation. RC and RM-legacy semantics are unchanged by this
+        // native allocation. RC and unpooled-RM semantics are unchanged by this
         // key, so this block is gated on the pooled runtime.
-        if (runtime_mode == ub::UbRuntimeMode::kPooledRm) {
+        if (runtime_mode == ub::UbRuntimeMode::kRmPooled) {
             uint64_t required_targets = 0;
             if (probe_topology->declared()) {
                 required_targets = probe_topology->ports().size();
@@ -763,7 +761,7 @@ struct UbTransport::Impl {
 
         if (contexts.empty()) {
             // Name the devices that device selection excluded (e.g. bonding
-            // devices under physical-only RM Legacy) so an exhausted-
+            // devices under physical-only RM) so an exhausted-
             // selection failure is directly attributable instead of a bare
             // "no context" message.
             std::string reason = "No UB context initialized successfully";
@@ -812,11 +810,11 @@ struct UbTransport::Impl {
                     jetty_options.max_sge, device_caps.max_remote_sge));
             }
         }
-        // rm_pool runs the RM transport (validated by the config gate). Both
-        // the pooled members and this side's endpoint Jetties are created in RM
-        // mode, and an RM Jetty is never bound: every WR carries its own
-        // imported target (design §5.2 / M-4).
-        if (parsed.runtime_profile == ub::UbRuntimeProfile::kRmPool) {
+        // The pooled RM runtime runs the RM transport (validated by the
+        // config gate). Both the pooled members and this side's endpoint
+        // Jettys are created in RM mode, and an RM Jetty is never bound:
+        // every WR carries its own imported target (design §5.2 / M-4).
+        if (runtime_mode == ub::UbRuntimeMode::kRmPooled) {
             jetty_options.transport_mode = ub::JettyTransportMode::kRm;
         }
         if (safe_slice_size == 0 || jetty_options.depth == 0 ||
@@ -856,12 +854,12 @@ struct UbTransport::Impl {
         endpoints = std::make_unique<ub::EndpointStore>(
             adapter, params.max_endpoints, params.jetty_per_endpoint,
             jetty_options);
-        // Simple send-Jetty reuse (RM Legacy only): attach a per-context idle
-        // pool so endpoint incarnations lease Jettys LIFO instead of always
-        // creating and deleting them. Each pool is created with that
+        // Simple send-Jetty reuse (unpooled RM only): attach a per-context
+        // idle pool so endpoint incarnations lease Jettys LIFO instead of
+        // always creating and deleting them. Each pool is created with that
         // Context's own JettyOptions (G-03); RC installs never attach a pool,
         // so the legacy create/delete path is unchanged.
-        if (runtime_mode == ub::UbRuntimeMode::kRmLegacy &&
+        if (runtime_mode == ub::UbRuntimeMode::kRmUnPooled &&
             params.jetty_reuse.enable) {
             for (auto& context : contexts) {
                 context->attachJettyPool(std::make_shared<ub::UbSendJettyPool>(
@@ -869,24 +867,24 @@ struct UbTransport::Impl {
                     context->jettyOptions().value_or(jetty_options)));
             }
         }
-        // rm_pool data path (C01/C05/C06): attach one SendJettyPool per
+        // Pooled RM data path (C01/C05/C06): attach one SendJettyPool per
         // context plus the process-wide admission ledgers. Every gate below
         // fails install closed; nothing is attached partially. The pool is
         // the only producer of pooled members, and the workers' data path is
         // the only consumer: a context without an attached pool never enters
         // the pooled branch.
-        if (runtime_mode == ub::UbRuntimeMode::kPooledRm) {
-            // M9: rm_pool runs the RM transport, so every selected device must
-            // advertise it. Failing here is much cheaper than failing on the
-            // first createJetty.
+        if (runtime_mode == ub::UbRuntimeMode::kRmPooled) {
+            // M9: the pooled RM runtime runs the RM transport, so every
+            // selected device must advertise it. Failing here is much cheaper
+            // than failing on the first createJetty.
             for (const auto& context : contexts) {
                 if (!context) continue;
                 const uint16_t modes =
                     context->deviceInfo().capabilities.transport_modes;
                 if (modes != 0 && (modes & ub::kUrmaTransportModeRm) == 0) {
                     return failInstall(Status::InvalidArgument(
-                        "runtime_profile=rm_pool requires devices that support "
-                        "the RM transport mode" LOC_MARK));
+                        "trans_mode=rm with jetty_pool/enable=true requires "
+                        "devices that support the RM transport mode" LOC_MARK));
                 }
             }
             native_budget = std::make_shared<ub::NativeBudget>();
@@ -906,8 +904,8 @@ struct UbTransport::Impl {
                     adapter->providerContract());
                 if (!status.ok()) {
                     return failInstall(Status::InvalidArgument(
-                        "rm_pool requires a verifiable asynchronous drain "
-                        "contract: " +
+                        "the pooled RM runtime requires a verifiable "
+                        "asynchronous drain contract: " +
                         status.ToString()));
                 }
                 // Every drain step runs here, never on a JFC poller and never
@@ -941,8 +939,8 @@ struct UbTransport::Impl {
                 }
                 if (configured == 0) {
                     return failInstall(Status::InvalidArgument(
-                        "rm_pool requires a positive native Jetty budget for "
-                        "device " +
+                        "the pooled RM runtime requires a positive native "
+                        "Jetty budget for device " +
                         device_key + LOC_MARK));
                 }
                 status = native_budget->configure(device_key, verified,
@@ -987,7 +985,7 @@ struct UbTransport::Impl {
                             : 0;
                     if (capacity == 0) {
                         return failInstall(Status::InvalidArgument(
-                            "rm_pool JFC credit capacity is exhausted on "
+                            "pooled RM JFC credit capacity is exhausted on "
                             "device " +
                             device.native_device_name + LOC_MARK));
                     }
@@ -1839,8 +1837,7 @@ struct UbTransport::Impl {
         UbBootstrapDesc bootstrap;
         Status status;
         const bool rm_endpoint_runtime =
-            runtime_mode == ub::UbRuntimeMode::kRmLegacy ||
-            runtime_mode == ub::UbRuntimeMode::kPooledRm;
+            runtime_mode != ub::UbRuntimeMode::kRcLegacy;
         if (rm_endpoint_runtime) {
             status = endpoint->makeBootstrapDescV2(
                 local_segment_name, local_path, peer_path,
@@ -2062,8 +2059,7 @@ struct UbTransport::Impl {
         // The mode gate precedes endpoint eviction, Jetty creation and native
         // import/bind side effects. RC remains on v1; RM requires a strict v2
         // request with no reply_msg.
-        const bool rm_runtime = runtime_mode == ub::UbRuntimeMode::kRmLegacy ||
-                                runtime_mode == ub::UbRuntimeMode::kPooledRm;
+        const bool rm_runtime = runtime_mode != ub::UbRuntimeMode::kRcLegacy;
         auto gate_status = ub::gateUbBootstrapForMode(
             rm_runtime ? ub::UbBootstrapMode::RM : ub::UbBootstrapMode::RC,
             params.bootstrap_protocol, request);
@@ -2239,9 +2235,10 @@ struct UbTransport::Impl {
     std::atomic<bool> shutting_down{false};
     std::atomic<uint64_t> segment_generation{generationSeed()};
     ub::UbParams params;
-    // Resolved once during install and never switched at runtime. RM Legacy
-    // carries the node incarnation and topology epoch published in bootstrap
-    // v2 descriptors; both are transport-lifetime stable in the P1 baseline.
+    // Resolved once during install and never switched at runtime. Every RM
+    // form carries the node incarnation and topology epoch published in
+    // bootstrap v2 descriptors; both are transport-lifetime stable in the P1
+    // baseline.
     ub::UbRuntimeMode runtime_mode{ub::UbRuntimeMode::kRcLegacy};
     const uint64_t node_incarnation{generationSeed()};
     // topology_epoch identifies one transport install. It must change on
@@ -2282,7 +2279,7 @@ struct UbTransport::Impl {
     std::unique_ptr<ub::ProbeLinkManager> probe_manager;
     std::unique_ptr<ub::ProbeScheduler> probe_scheduler;
     std::unique_ptr<ub::UbWorkers> workers;
-    // rm_pool admission components, owned by the install generation and
+    // Pooled RM admission components, owned by the install generation and
     // shared with the workers. Reset during shutdown after the workers stop
     // and the contexts (pool owners) are released.
     std::shared_ptr<ub::NativeBudget> native_budget;
@@ -2290,14 +2287,15 @@ struct UbTransport::Impl {
     // table per install generation, shared by the pools and the workers.
     std::shared_ptr<ub::TombstoneTable> tombstones;
     // Process-authoritative receive-target quota (B-11 / C05.1). Frozen at
-    // rm_pool install; the shared_ptr is dropped on shutdown but the process
+    // pooled RM install; the shared_ptr is dropped on shutdown but the process
     // registry keeps the accounting alive across reinstall generations.
     std::shared_ptr<ub::NodeTargetQuota> node_target_quota;
-    // C04 path layer (path snapshot / load charge). Created for rm_pool and
-    // shared with the workers; dropped on shutdown after the workers stop.
+    // C04 path layer (path snapshot / load charge). Created for the pooled
+    // RM runtime and shared with the workers; dropped on shutdown after the
+    // workers stop.
     std::shared_ptr<ub::UbPathRegistry> path_registry;
-    // C03 async bootstrap seam. Created for rm_pool; executes the endpoint
-    // handshake off the posting threads.
+    // C03 async bootstrap seam. Created for the pooled RM runtime; executes
+    // the endpoint handshake off the posting threads.
     std::shared_ptr<ub::AsyncColdResolveScheduler> cold_resolver;
     // v1 peers that carried a v2 block (sanitized ignore, design §6.4).
     std::atomic<uint64_t> bootstrap_v2_ignored{0};

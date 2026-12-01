@@ -285,7 +285,7 @@ class AutoImportAdapter final : public UrmaAdapter {
             return Status::InvalidArgument("bad Jetty");
         if (fake->rmMode()) {
             return Status::InvalidArgument(
-                "RM Legacy Jettys never bind a remote Jetty");
+                "RM Jettys never bind a remote Jetty");
         }
         bind_jetty_calls_.fetch_add(1, std::memory_order_relaxed);
         fake->bind();
@@ -454,9 +454,12 @@ std::shared_ptr<Topology> fakeTopology() {
     return topology;
 }
 
-void applyRmLegacyDefaults(Config& config) {
+// Unpooled RM defaults: trans_mode=rm selects RM and the jetty_pool default
+// (enable=false) keeps the unpooled data path -- the runtime form the old
+// runtime_profile=rm_legacy spelling used to select. A test that needs the
+// pooled runtime sets transports/ub/jetty_pool/enable explicitly.
+void applyRmUnpooledDefaults(Config& config) {
     config.set("transports/ub/enable", true);
-    config.set("transports/ub/runtime_profile", "rm_legacy");
     config.set("transports/ub/trans_mode", "rm");
     config.set("transports/ub/physical_only", true);
 }
@@ -597,7 +600,7 @@ TEST(UbAutoImportTest, DeviceIdentitiesToJsonMatchesManualSchema) {
     ASSERT_TRUE(json.is_array());
     ASSERT_EQ(json.size(), 1U);
     const auto& record = json.front();
-    // Exactly the keys generate_rm_legacy_config.py and manual tent-perf.json
+    // Exactly the keys generate_rm_config.py and manual tent-perf.json
     // configuration use; UbParams::FromConfig reads the same schema.
     EXPECT_EQ(record.at("native_device_name"), device.native_device_name);
     EXPECT_EQ(record.at("native_device_path"), device.native_device_path);
@@ -737,10 +740,10 @@ TEST(UbAutoImportTest, InstallAutoImportsIdentitiesWithoutManualConfig) {
     const std::string segment_name =
         "127.0.0.1:" + std::to_string(static_cast<unsigned>(port));
 
-    // RM legacy config without any device_identities: the manual flow used to
-    // fail the FromConfig gate here; auto-import must fill the gap.
+    // Unpooled RM config without any device_identities: the manual flow used
+    // to fail the FromConfig gate here; auto-import must fill the gap.
     auto config = std::make_shared<Config>();
-    applyRmLegacyDefaults(*config);
+    applyRmUnpooledDefaults(*config);
     config->set("transports/ub/auto_import/eids_per_device", 2);
 
     UbTransport transport(adapter);
@@ -782,7 +785,7 @@ TEST(UbAutoImportTest, ExplicitIdentitiesTakePrecedenceOverAutoImport) {
         "127.0.0.1:" + std::to_string(static_cast<unsigned>(port));
 
     auto config = std::make_shared<Config>();
-    applyRmLegacyDefaults(*config);
+    applyRmUnpooledDefaults(*config);
     const auto device = rmCapableDevice();
     const nlohmann::json explicit_identities = nlohmann::json::array(
         {{{"native_device_name", device.native_device_name},
@@ -818,7 +821,7 @@ TEST(UbAutoImportTest, AutoImportFailsClosedWhenNoCompleteDevice) {
         "127.0.0.1:" + std::to_string(static_cast<unsigned>(port));
 
     auto config = std::make_shared<Config>();
-    applyRmLegacyDefaults(*config);
+    applyRmUnpooledDefaults(*config);
     UbTransport transport(adapter);
     std::string mutable_segment_name = segment_name;
     const auto status =
@@ -849,7 +852,7 @@ TEST(UbAutoImportTest, AutoImportPersistsToConfigSourceFile) {
     // ConfigHelper::loadFromEnv does.
     {
         Config seed;
-        applyRmLegacyDefaults(seed);
+        applyRmUnpooledDefaults(seed);
         ASSERT_TRUE(seed.saveFile(path.string()).ok());
     }
     auto config = std::make_shared<Config>();
@@ -905,7 +908,7 @@ TEST(UbAutoImportTest, RmSelfReadWriteWithoutManualIdentities) {
                     .ok());
 
     auto config = std::make_shared<Config>();
-    applyRmLegacyDefaults(*config);
+    applyRmUnpooledDefaults(*config);
     config->set("transports/ub/worker_count", 1);
     config->set("transports/ub/poller_count", 1);
     config->set("transports/ub/jfc_per_context", 1);
@@ -975,7 +978,7 @@ TEST(UbAutoImportTest, RmSelfReadWriteWithoutManualIdentities) {
     EXPECT_GE(adapter->rmPostCalls(), 1U)
         << "the RM data plane must post with an explicit imported target";
     EXPECT_EQ(adapter->bindJettyCalls(), 0U)
-        << "RM Legacy posts must not rely on bound remote Jettys";
+        << "Unpooled RM posts must not rely on bound remote Jettys";
     ASSERT_FALSE(adapter->importedIds().empty())
         << "the peer's Jetty target must be imported automatically";
 

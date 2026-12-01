@@ -656,7 +656,7 @@ if(USE_UB)
   add_test(NAME tent_ub_probe_peer_coordinator_test
            COMMAND tent_ub_probe_peer_coordinator_test)
 
-  # Pooled rm_pool core components (C05/C06/C07): budget ledger, admission
+  # Pooled RM core components (C05/C06/C07): budget ledger, admission
   # tickets, per-attempt send pool and completion gate. Software-only: the
   # fake adapter needs no provider or NIC.
   # Tombstone table and recovery budgets (design §7.2): unproven destruction

@@ -44,47 +44,49 @@ TEST(UbAdmissionTest, QueueBudgetCountsQueuedAndParkedTogether) {
 
 // ---------------------------------------------------------------------------
 // §12 configuration gate: every W3 key is validated once at install time and
-// the pooled profile fails closed.
-TEST(UbAdmissionTest, PooledProfileRequiresTheFullKeyMatrix) {
+// the pooled runtime fails closed.
+TEST(UbAdmissionTest, PooledRuntimeRequiresTheFullKeyMatrix) {
     Config config;
     UbParams params;
 
     // Defaults are the RC legacy baseline and never request a pool.
     ASSERT_TRUE(UbParams::FromConfig(config, params).ok());
-    EXPECT_EQ(params.runtime_profile, UbRuntimeProfile::kRcLegacy);
+    EXPECT_EQ(params.trans_mode, UbTransportMode::kRc);
     EXPECT_FALSE(params.pooledSendPoolRequested());
 
-    // rm_pool without the RM transport mode is rejected.
+    // The removed runtime_profile key is rejected fail-closed with
+    // migration guidance, whatever its value.
     config.set("transports/ub/runtime_profile", std::string("rm_pool"));
-    config.set("transports/ub/jetty_pool/enable", true);
+    EXPECT_FALSE(UbParams::FromConfig(config, params).ok());
+    config.set("transports/ub/runtime_profile", std::string("rm_legacy"));
     EXPECT_FALSE(UbParams::FromConfig(config, params).ok());
 
-    // ... with the RM mode it is accepted.
-    config.set("transports/ub/trans_mode", std::string("rm"));
-    ASSERT_TRUE(UbParams::FromConfig(config, params).ok());
+    // Pooling under the default RC transport mode is rejected.
+    Config rc_pool;
+    rc_pool.set("transports/ub/jetty_pool/enable", true);
+    EXPECT_FALSE(UbParams::FromConfig(rc_pool, params).ok());
+
+    // Pooling under the RM transport mode is accepted.
+    Config rm_pool;
+    rm_pool.set("transports/ub/trans_mode", std::string("rm"));
+    rm_pool.set("transports/ub/jetty_pool/enable", true);
+    ASSERT_TRUE(UbParams::FromConfig(rm_pool, params).ok());
     EXPECT_TRUE(params.pooledSendPoolRequested());
 
     // The runtime brake always wins.
-    config.set("transports/ub/jetty_pool/force_disable", true);
-    EXPECT_FALSE(UbParams::FromConfig(config, params).ok());
-    config.set("transports/ub/jetty_pool/force_disable", false);
+    rm_pool.set("transports/ub/jetty_pool/force_disable", true);
+    EXPECT_FALSE(UbParams::FromConfig(rm_pool, params).ok());
+    rm_pool.set("transports/ub/jetty_pool/force_disable", false);
 
-    // rm_pool does NOT force probe/enabled (M-3): probing stays an independent
-    // v1.7 decision.
+    // Pooling does NOT force probe/enabled (M-3): probing stays an
+    // independent decision.
     EXPECT_FALSE(params.probe.enabled);
-    ASSERT_TRUE(UbParams::FromConfig(config, params).ok());
+    ASSERT_TRUE(UbParams::FromConfig(rm_pool, params).ok());
 
-    // A pool switch outside rm_pool is a structural conflict.
-    Config legacy;
-    legacy.set("transports/ub/jetty_pool/enable", true);
-    EXPECT_FALSE(UbParams::FromConfig(legacy, params).ok());
-
-    // rm_legacy needs trans_mode=rm and must not enable the pool.
-    Config rm_legacy;
-    rm_legacy.set("transports/ub/runtime_profile", std::string("rm_legacy"));
-    EXPECT_FALSE(UbParams::FromConfig(rm_legacy, params).ok());
-    rm_legacy.set("transports/ub/trans_mode", std::string("rm"));
-    ASSERT_TRUE(UbParams::FromConfig(rm_legacy, params).ok());
+    // trans_mode=rm with the pool off is the unpooled RM runtime.
+    Config rm_unpooled;
+    rm_unpooled.set("transports/ub/trans_mode", std::string("rm"));
+    ASSERT_TRUE(UbParams::FromConfig(rm_unpooled, params).ok());
     EXPECT_FALSE(params.pooledSendPoolRequested());
 }
 
@@ -319,7 +321,7 @@ TEST(UbAdmissionTest, TaskPermitCapsOnlyItsOwnTask) {
 }
 
 TEST(UbAdmissionTest, TaskPermitUnlimitedKeepsLegacyBehavior) {
-    // K == 0 is the legacy "no task cap" value used by RC/RM legacy and every
+    // K == 0 is the legacy "no task cap" value used by RC/unpooled RM and every
     // pre-W3 caller.
     auto task = makeTask(/*k=*/0);
     for (int i = 0; i < 128; ++i) EXPECT_TRUE(task->tryAcquireAttemptSlot());

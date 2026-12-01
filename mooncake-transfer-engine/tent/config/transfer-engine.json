@@ -78,7 +78,6 @@
             "endpoint_cooldown_ms": 30000,
             "enable_bandwidth_estimation": true,
             "enable_notifications": false,
-            "runtime_profile": "rc_legacy",
             "trans_mode": "rc",
             "jetty_pool": {
                 "enable": false,
