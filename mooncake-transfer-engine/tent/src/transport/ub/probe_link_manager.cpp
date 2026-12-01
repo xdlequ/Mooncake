@@ -1021,6 +1021,7 @@ void ProbeLinkManager::applyLocked(const Completion& completion,
     const bool test_mode = params_.test_periodic_all;
     switch (completion.category) {
         case CompletionCategory::SUCCESS: {
+            const uint64_t failures_before_reset = runtime.consecutive_failures;
             runtime.consecutive_failures = 0;
             runtime.backoff_ns = 0;
             ++runtime.success_count;
@@ -1035,8 +1036,9 @@ void ProbeLinkManager::applyLocked(const Completion& completion,
                                 "probe_success", effects);
             }
             if (externalGateOk(edge)) {
-                LOG_EVERY_N(INFO, 100)
-                    << "UB probe path recovered: " << pathText(version);
+                LOG(INFO) << "UB probe path recovered: " << pathText(version)
+                          << " failures_since_isolated="
+                          << failures_before_reset;
                 publishHealthyLocked(version, runtime, "probe_success",
                                      effects);
             } else {
@@ -1073,10 +1075,10 @@ void ProbeLinkManager::applyLocked(const Completion& completion,
                     backoffDelayLocked(runtime.consecutive_failures);
                 runtime.next_probe_ns = now_ns + runtime.backoff_ns;
             }
-            LOG_EVERY_N(WARNING, 100)
-                << "UB probe path error: " << pathText(version)
-                << " failures=" << runtime.consecutive_failures
-                << " backoff_ns=" << runtime.backoff_ns;
+            LOG(WARNING) << "UB probe path error: " << pathText(version)
+                         << " failures=" << runtime.consecutive_failures
+                         << " backoff_ns=" << runtime.backoff_ns
+                         << " next_probe_ns=" << runtime.next_probe_ns;
             if (!test_mode) {
                 laneRetireLocked(port, now_ns, version,
                                  Status::RdmaError("probe remote path error"),
@@ -1102,18 +1104,20 @@ void ProbeLinkManager::applyLocked(const Completion& completion,
             }
             if (!test_probe) {
                 ++runtime.consecutive_failures;
-                // Cap the backoff well below the path-fault maximum: the area
-                // is stable, so a probe every few seconds is enough to notice
-                // link-up without rebuilding on every completion.
-                runtime.backoff_ns =
-                    std::min(backoffDelayLocked(runtime.consecutive_failures),
-                             4 * params_.intervalNs());
+                // Keep retrying on the plain probe interval. The area is
+                // stable here (the lane is retired at most once), so the
+                // retry carries no exponential growth: the cap is now the
+                // interval itself instead of 4 * interval, which used to pin
+                // the ISOLATED-state probe cadence to 4s at the default
+                // 1000ms interval and delay link-up detection by up to 3s.
+                runtime.backoff_ns = params_.intervalNs();
                 runtime.next_probe_ns = now_ns + runtime.backoff_ns;
             }
-            LOG_EVERY_N(WARNING, 100)
-                << "UB probe path local access error: " << pathText(version)
-                << " failures=" << runtime.consecutive_failures
-                << " backoff_ns=" << runtime.backoff_ns;
+            LOG(WARNING) << "UB probe path local access error: "
+                         << pathText(version)
+                         << " failures=" << runtime.consecutive_failures
+                         << " backoff_ns=" << runtime.backoff_ns
+                         << " next_probe_ns=" << runtime.next_probe_ns;
             if (!test_mode) {
                 if (runtime.consecutive_failures == 1) {
                     laneRetireLocked(
@@ -1152,12 +1156,12 @@ void ProbeLinkManager::applyLocked(const Completion& completion,
             // stable and back off like a path fault: the first successful
             // probe after link-up recovers the path.
             ++runtime.consecutive_failures;
-            // Cap the lane/config backoff well below the path-fault maximum:
-            // the area is stable now, so a probe every few seconds is enough
-            // to notice link-up without rebuilding on every completion.
-            runtime.backoff_ns =
-                std::min(backoffDelayLocked(runtime.consecutive_failures),
-                         4 * params_.intervalNs());
+            // Same cadence as the path-fault branch: some drivers report a
+            // link-down as MEMORY_ERROR rather than LOCAL_ACCESS_ERROR, so the
+            // lane/config retry must not sit behind a 4 * interval cap either.
+            // The lane is retired at most once here too, so retrying on the
+            // plain interval carries no rebuild storm.
+            runtime.backoff_ns = params_.intervalNs();
             runtime.next_probe_ns = now_ns + runtime.backoff_ns;
             if (runtime.health != LinkHealth::kIsolated) {
                 // HEALTHY paths are not probed periodically, so a lane that
@@ -1167,11 +1171,11 @@ void ProbeLinkManager::applyLocked(const Completion& completion,
                 setHealthLocked(version, runtime, LinkHealth::kIsolated,
                                 "probe_failure", effects);
             }
-            LOG_EVERY_N(WARNING, 100)
-                << "UB probe area configuration error: " << pathText(version)
-                << " jetty_gen=" << port.generation
-                << " failures=" << runtime.consecutive_failures
-                << " backoff_ns=" << runtime.backoff_ns;
+            LOG(WARNING) << "UB probe area configuration error: "
+                         << pathText(version)
+                         << " jetty_gen=" << port.generation
+                         << " failures=" << runtime.consecutive_failures
+                         << " backoff_ns=" << runtime.backoff_ns;
             if (runtime.consecutive_failures == 1) {
                 laneRetireLocked(
                     port, now_ns, version,
@@ -1195,10 +1199,9 @@ void ProbeLinkManager::applyLocked(const Completion& completion,
                 runtime.next_probe_ns = now_ns + params_.intervalNs();
                 return;
             }
-            LOG_EVERY_N(WARNING, 100)
-                << "UB probe lane error: " << pathText(version)
-                << " jetty_gen=" << port.generation
-                << " category=" << static_cast<int>(completion.category);
+            LOG(WARNING) << "UB probe lane error: " << pathText(version)
+                         << " jetty_gen=" << port.generation << " category="
+                         << static_cast<int>(completion.category);
             laneRetireLocked(port, now_ns, version,
                              Status::InternalError("probe lane error"),
                              effects);
