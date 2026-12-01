@@ -268,12 +268,17 @@ struct UbParams {
     // Pooled data-path knobs; dormant until the rm_pool gate matrix passes.
     UbSendPoolParams send_pool;
     UbNativeBudgetParams native_budget;
+    // Historical default of the node-level cap below. Keeping the value at 8
+    // preserves the behavior of deployments that never configure the key.
+    static constexpr uint32_t kDefaultMaxTargetJettiesPerNode = 8;
     // Node-level cap on receive-side target native Jetties (guidance 4.2.1):
     // total across all senders, Contexts, devices/EIDs, Engines and resource
-    // generations of one node. Default 8 when absent; 0 is never unlimited.
-    // Frozen at node install for rm_pool; RC/RM legacy semantics are
-    // unchanged by this key.
-    uint32_t max_target_jetties_per_node = 8;
+    // generations of one node. Configured through
+    // transports/ub/max_target_jetties_per_node or the dedicated
+    // MC_URMA_MAX_TARGET_JETTIES_PER_NODE env override; absent keeps the
+    // default above. 0 is never unlimited. Frozen at node install for rm_pool;
+    // RC/RM legacy semantics are unchanged by this key.
+    uint32_t max_target_jetties_per_node = kDefaultMaxTargetJettiesPerNode;
 
     bool enable_bandwidth_estimation = true;
     bool enable_notifications = false;

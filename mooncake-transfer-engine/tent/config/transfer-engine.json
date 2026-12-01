@@ -71,6 +71,7 @@
             "jfc_per_context": 1,
             "jetty_per_endpoint": 4,
             "max_endpoints": 4096,
+            "max_target_jetties_per_node": 8,
             "slice_size": 65536,
             "max_retries": 3,
             "slice_timeout_ms": 10000,

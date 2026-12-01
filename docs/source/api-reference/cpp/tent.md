@@ -127,6 +127,56 @@ Compatibility mode still requires every server-local buffer to have a current
 TCP registration and holds its lease for the full copy; it relaxes wire
 identity only, not unregister lifetime safety.
 
+### UB Node Target Jetty Quota
+
+The pooled UB RM runtime (`transports/ub/runtime_profile` = `"rm_pool"`) caps
+the receive-side target native Jetties of one node with
+`transports/ub/max_target_jetties_per_node`. The cap covers every sender,
+Context, device/EID, Engine and resource generation on the node. Send-pool
+Jetties and in-flight work requests are bounded by other budgets and do not
+consume this quota.
+
+| Setting | Value |
+| --- | --- |
+| Config key | `transports/ub/max_target_jetties_per_node` |
+| Environment override | `MC_URMA_MAX_TARGET_JETTIES_PER_NODE` |
+| Default | `8` (identical to earlier releases) |
+| Range | integer `1..UINT32_MAX`; `0` is never "unlimited" |
+
+Configure it in the JSON configuration file, or inline in `MC_TENT_CONF`:
+
+```json
+{
+  "transports": {
+    "ub": {
+      "max_target_jetties_per_node": 16
+    }
+  }
+}
+```
+
+or per process without editing the configuration file:
+
+```bash
+export MC_URMA_MAX_TARGET_JETTIES_PER_NODE=16
+```
+
+The environment override wins over the JSON value. The key is read when the UB
+transport installs and the resulting limit is frozen for the process lifetime;
+changing it takes a restart or transport reinstall, not a rebuild.
+
+Behavior by value:
+
+- The limit must cover the static topology demand (one receive target per
+  selected port). When the topology needs more targets than the limit, install
+  fails with `InvalidArgument` before any native resource is created.
+- Runtime reservations use one node-wide ledger. When the limit is reached,
+  new target creation is deferred as a capacity rejection instead of widening
+  the limit or reclaiming an occupied slot.
+- Zero, negative, non-integer and out-of-range values are rejected at parse or
+  install time; they are never silently coerced into the default.
+- RC and RM legacy runtimes ignore the key, so their behavior is unchanged.
+
 (custom-nic-priority-matrix)=
 ### Custom NIC Priority Matrix
 

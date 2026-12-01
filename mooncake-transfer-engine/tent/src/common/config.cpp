@@ -307,6 +307,19 @@ Status ConfigHelper::loadFromEnv(Config& config) {
         }
     }
 
+    // Node-wide receive-target Jetty quota for the pooled RM runtime. A
+    // dedicated env override lets operators change it per pod without editing
+    // MC_TENT_CONF; it is applied after the JSON/file load so the env wins.
+    // An empty value means unset, so the JSON value or the built-in default
+    // stays effective instead of failing the strict numeric reader.
+    if (const char* target_quota =
+            std::getenv("MC_URMA_MAX_TARGET_JETTIES_PER_NODE")) {
+        if (*target_quota != '\0') {
+            config.setFromString("transports/ub/max_target_jetties_per_node",
+                                 std::string(target_quota));
+        }
+    }
+
     // Legacy keys for backward compatibility (MC_* env vars)
     setConfig(config, "MOONCAKE_LOCAL_HOSTNAME", "rpc_server_hostname");
     if (std::getenv("MC_FORCE_TCP")) {

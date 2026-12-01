@@ -652,6 +652,61 @@ TEST(TransferEngineConfigOverrideTest, InvalidUrmaTransModeFailsLoadFromEnv) {
     EXPECT_TRUE(ConfigHelper().loadFromEnv(config).IsInvalidArgument());
 }
 
+// The node-wide receive-target Jetty quota is runtime configuration, not a
+// compile-time constant. Absent key and unset/empty env keep the historical
+// default of 8, so existing deployments do not change behavior.
+TEST(TransferEngineConfigOverrideTest,
+     UbMaxTargetJettiesPerNodeDefaultsToHistoricalValue) {
+    EnvVarGuard conf_guard("MC_TENT_CONF", "");
+    EnvVarGuard quota_guard("MC_URMA_MAX_TARGET_JETTIES_PER_NODE", "");
+
+    Config config;
+    ASSERT_TRUE(ConfigHelper().loadFromEnv(config).ok());
+    ub::UbParams params;
+    ASSERT_TRUE(ub::UbParams::FromConfig(config, params).ok());
+    EXPECT_EQ(params.max_target_jetties_per_node, 8U);
+}
+
+// The JSON key is honored, and the dedicated env override wins over it.
+TEST(TransferEngineConfigOverrideTest,
+     UbMaxTargetJettiesPerNodeLoadsFromConfigAndEnv) {
+    EnvVarGuard conf_guard(
+        "MC_TENT_CONF",
+        R"({"transports":{"ub":{"max_target_jetties_per_node":9}}})");
+    {
+        EnvVarGuard quota_unset("MC_URMA_MAX_TARGET_JETTIES_PER_NODE", "");
+        Config from_config;
+        ASSERT_TRUE(ConfigHelper().loadFromEnv(from_config).ok());
+        ub::UbParams params;
+        ASSERT_TRUE(ub::UbParams::FromConfig(from_config, params).ok());
+        EXPECT_EQ(params.max_target_jetties_per_node, 9U);
+    }
+
+    EnvVarGuard quota_guard("MC_URMA_MAX_TARGET_JETTIES_PER_NODE", "12");
+    Config overridden;
+    ASSERT_TRUE(ConfigHelper().loadFromEnv(overridden).ok());
+    EXPECT_EQ(overridden.get("transports/ub/max_target_jetties_per_node", 0),
+              12);
+    ub::UbParams params;
+    ASSERT_TRUE(ub::UbParams::FromConfig(overridden, params).ok());
+    EXPECT_EQ(params.max_target_jetties_per_node, 12U);
+}
+
+// An explicit but invalid env value fails closed at parse time instead of
+// being silently coerced into the default.
+TEST(TransferEngineConfigOverrideTest,
+     InvalidUbMaxTargetJettiesPerNodeEnvFailsClosed) {
+    for (const char* value : {"0", "-1", "abc", "8.5"}) {
+        SCOPED_TRACE(value);
+        EnvVarGuard quota_guard("MC_URMA_MAX_TARGET_JETTIES_PER_NODE", value);
+        Config config;
+        ASSERT_TRUE(ConfigHelper().loadFromEnv(config).ok());
+        ub::UbParams params;
+        EXPECT_TRUE(
+            ub::UbParams::FromConfig(config, params).IsInvalidArgument());
+    }
+}
+
 TEST(TransferEngineConfigOverrideTest,
      LegacyRdmaSliceAffinityLogEnvLoadsIntoTentConfig) {
     EnvVarGuard guard("MC_LOG_RDMA_SLICE_AFFINITY", "true");
