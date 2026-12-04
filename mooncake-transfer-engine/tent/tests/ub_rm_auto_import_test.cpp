@@ -1037,14 +1037,20 @@ void runRmSelfReadWriteWithoutManualIdentities(bool probe_enabled) {
     EXPECT_EQ(transfer.transferred_bytes, source.size());
     EXPECT_EQ(source, target);
     if (probe_enabled) {
-        const auto probe_deadline =
+        // The learned edge is published by the source's periodic refresh, but
+        // a healthy path is probed only after a business fault, matching the
+        // declared-topology mode.
+        const auto link_deadline =
             std::chrono::steady_clock::now() + std::chrono::seconds(3);
-        while (transport.probeLinkStats().probe_success < 2 &&
-               std::chrono::steady_clock::now() < probe_deadline) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        while (transport.probeLinkCount() < 1 &&
+               std::chrono::steady_clock::now() < link_deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
         EXPECT_EQ(transport.probeLinkCount(), 1U);
-        EXPECT_GE(transport.probeLinkStats().probe_success, 2U);
+        // Several probe intervals later the healthy path must still be quiet.
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        EXPECT_EQ(transport.probeLinkStats().probe_scheduled, 0U);
+        EXPECT_EQ(transport.probeLinkStats().probe_success, 0U);
     }
     EXPECT_GE(adapter->rmPostCalls(), 1U)
         << "the RM data plane must post with an explicit imported target";
@@ -1063,7 +1069,7 @@ TEST(UbAutoImportTest, RmSelfReadWriteWithoutManualIdentities) {
     runRmSelfReadWriteWithoutManualIdentities(false);
 }
 
-TEST(UbAutoImportTest, ProbeSwitchMonitorsOnlyAnEstablishedRmPath) {
+TEST(UbAutoImportTest, ProbeSwitchLearnsTheRmPathWithoutPeriodicProbes) {
     runRmSelfReadWriteWithoutManualIdentities(true);
 }
 

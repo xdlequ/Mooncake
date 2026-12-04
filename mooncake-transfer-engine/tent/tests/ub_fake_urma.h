@@ -317,6 +317,7 @@ class FakeUrmaAdapter final : public UrmaAdapter {
         return Status::OK();
     }
     Status deleteJetty(JettyPtr& jetty) override {
+        delete_jetty_calls_.fetch_add(1, std::memory_order_relaxed);
         if (delete_jetty_failures_.load(std::memory_order_acquire) != 0 &&
             delete_jetty_failures_.fetch_sub(1, std::memory_order_acq_rel) >
                 0) {
@@ -899,6 +900,9 @@ class FakeUrmaAdapter final : public UrmaAdapter {
     uint64_t quiesceCalls() const {
         return quiesce_calls_.load(std::memory_order_relaxed);
     }
+    uint64_t deleteJettyCalls() const {
+        return delete_jetty_calls_.load(std::memory_order_relaxed);
+    }
     uint32_t lastRegisteredAccess() const {
         return last_registered_access_.load(std::memory_order_acquire);
     }
@@ -1035,6 +1039,7 @@ class FakeUrmaAdapter final : public UrmaAdapter {
     mutable std::mutex pending_mutex_;
     std::vector<Pending> pending_;
     std::atomic<uint64_t> quiesce_calls_{0};
+    std::atomic<uint64_t> delete_jetty_calls_{0};
     std::atomic<uint32_t> last_registered_access_{0};
     // Live native-handle counts, used by the standalone probe provider tests to
     // prove that every resource it creates is released again.

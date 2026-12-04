@@ -3739,14 +3739,20 @@ void UbWorkers::onFault(CompletionRecord& record, FaultKind kind) {
         } else {
             probe_manager_->onBusinessPathError(business->path, kind, now);
         }
-        if (kind == BusinessErrorKind::kPathFault &&
-            business->probe_key.valid()) {
-            std::function<void(uint64_t)> hint;
+        if (kind == BusinessErrorKind::kPathFault) {
+            const ProbePathKey key = business->probe_key.valid()
+                                         ? business->probe_key
+                                         : ProbePathKey{
+                                               business->path.local_topology_id,
+                                               business->path.remote_segment_id,
+                                               business->path.remote_device_id};
+            if (!key.valid()) return;
+            std::function<void(const ProbePathKey&)> hint;
             {
                 std::lock_guard<std::mutex> lock(probe_hint_mutex_);
                 hint = probe_refresh_hint_;
             }
-            if (hint) hint(business->probe_key.segment_id);
+            if (hint) hint(key);
         }
     };
     if (kind == FaultKind::kTimeout) {

@@ -29,6 +29,7 @@ namespace tent {
 namespace ub {
 
 class UbEndpoint;
+class ProbeLinkManager;
 
 // Learns the exact NIC pairs that completed a business RM handshake.
 class ConnectedProbePeerSource final : public ProbePeerDescriptorSource {
@@ -44,8 +45,11 @@ class ConnectedProbePeerSource final : public ProbePeerDescriptorSource {
 
     Status start();
     void stop();
+    // Set before start(). The manager outlives the source's worker thread.
+    void setLinkManager(ProbeLinkManager* manager) { link_manager_ = manager; }
     void observe(const std::shared_ptr<UbEndpoint>& endpoint,
                  const SegmentDesc& segment, uint64_t peer_incarnation);
+    void noteBusinessPathError(const ProbePathKey& key);
     Status snapshot(std::vector<ProbePeerDescriptor>& descriptors) override;
 
    private:
@@ -61,6 +65,8 @@ class ConnectedProbePeerSource final : public ProbePeerDescriptorSource {
         uint64_t next_refresh_ns{0};
         uint64_t retry_delay_ns{0};
         std::optional<ProbePeerDescriptor> descriptor;
+        bool retain_for_recovery{false};
+        bool fault_pending{false};
     };
 
     void refresh();
@@ -68,6 +74,7 @@ class ConnectedProbePeerSource final : public ProbePeerDescriptorSource {
     const ProbeParams params_;
     const size_t max_paths_;
     const HandshakeRpc rpc_;
+    ProbeLinkManager* link_manager_{nullptr};
     ThreadedControlExecutor executor_{"ub-connected-probe"};
     std::atomic<bool> running_{false};
     std::mutex mutex_;

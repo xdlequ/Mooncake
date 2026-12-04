@@ -140,6 +140,10 @@ struct PoolMember {
     // second blocking quiesce.
     bool fence_proven = false;
     bool reset_done = false;
+    // Native destruction is independent of tombstone/budget reconciliation.
+    // Only the first consumed outcome counts as a native destruction; later
+    // bookkeeping retries must not count or delete this member again.
+    bool native_destruction_proven = false;
     std::string retire_reason;
     // Native delete attempts that the provider answered with "still valid"
     // (DeleteOutcome::kRetained). Only drives the retry backoff; it is not a
@@ -397,8 +401,9 @@ struct SendJettyPoolStats {
     // number of phase-one retires whose lease is still outstanding.
     uint64_t async_retire_begun = 0;
     uint64_t async_retire_settled = 0;
-    // Native delete outcomes (design §8.1). A retained or unknown outcome
-    // never releases the member's budget.
+    // Native delete outcomes (design §8.1). Consumed counts each member once,
+    // excluding bookkeeping retries after its native handle is gone. A
+    // retained or unknown outcome never releases the member's budget.
     uint64_t delete_consumed = 0;
     uint64_t delete_retained = 0;
     uint64_t delete_unknown = 0;
@@ -645,6 +650,9 @@ class SendJettyPool final
     void clearCreateBackoffLocked(const PoolKey& pool_key);
     [[nodiscard]] bool inCreateBackoffLocked(const PoolKey& pool_key) const;
     void destroyRetired(std::vector<std::shared_ptr<PoolMember>> members);
+    // Snapshot existing retries once per pass. Failures produced while the
+    // snapshot is processed remain owned for a subsequent pass.
+    std::vector<std::shared_ptr<PoolMember>> takeDeleteRetries();
     // Breakdown behind unprovenCount(); requires mutex_ to be held.
     struct UnprovenCounts {
         size_t draining = 0;

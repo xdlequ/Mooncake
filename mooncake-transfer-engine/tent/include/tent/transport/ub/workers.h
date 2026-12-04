@@ -330,9 +330,11 @@ class UbWorkers final : public gate::Sink {
     // Context's WR is still in flight and delete its Jetty too early.
     [[nodiscard]] bool pooledLaneConverged(const LaneRefKey& lane) const;
 
-    // Business path-error hint used by the probe coordinator to refresh the
-    // affected peer early. Called outside the PLM lock; nullptr disables it.
-    void setProbeRefreshHint(std::function<void(uint64_t)> hint) {
+    // Business path-error hint used to refresh the affected probe peer or
+    // retain an automatically learned path until recovery. Called outside the
+    // PLM lock; nullptr disables it.
+    void setProbeRefreshHint(
+        std::function<void(const ProbePathKey&)> hint) {
         std::lock_guard<std::mutex> lock(probe_hint_mutex_);
         probe_refresh_hint_ = std::move(hint);
     }
@@ -753,7 +755,7 @@ class UbWorkers final : public gate::Sink {
     std::vector<ProbeSlot> probe_slots_;
     ProbeLinkManager* probe_manager_{nullptr};
     mutable std::mutex probe_hint_mutex_;
-    std::function<void(uint64_t)> probe_refresh_hint_;
+    std::function<void(const ProbePathKey&)> probe_refresh_hint_;
     // Read-only adjacency policy; nullptr when no topology was declared.
     const ProbeTopology* probe_topology_{nullptr};
     // Declared-edge kParamError invalidation (closed-loop design §5.6.3).

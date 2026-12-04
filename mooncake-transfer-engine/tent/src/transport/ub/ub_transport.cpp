@@ -1207,8 +1207,10 @@ struct UbTransport::Impl {
                     }
                     params.probe.provider = ub::ProbeProviderKind::kStandalone;
                     params.probe.dynamic_edges = true;
-                    params.probe.monitor_connected_paths =
-                        !params.probe.test_periodic_all;
+                    // Learn the graph from established business endpoints,
+                    // but schedule probe WRs only after a path fault, just as
+                    // the declared-topology mode does.
+                    params.probe.monitor_connected_paths = false;
                 }
                 if (params.probe.provider !=
                     ub::ProbeProviderKind::kStandalone) {
@@ -1324,6 +1326,9 @@ struct UbTransport::Impl {
             probe_manager->setReportSink(probe_provider.get());
             status = probe_manager->initialize(graph);
             if (!status.ok()) return failInstall(status);
+            if (connected_probe_source) {
+                connected_probe_source->setLinkManager(probe_manager.get());
+            }
             probe_provider->setAvailabilitySink(
                 probe_manager->availabilitySink());
             probe_provider->setCompletionSink(
@@ -1451,10 +1456,13 @@ struct UbTransport::Impl {
             ub::UbWorkers* raw = workers.get();
             cold_resolver->setReadyHint([raw] { raw->noteColdPathReady(); });
         }
-        if (probe_coordinator) {
-            workers->setProbeRefreshHint([this](uint64_t peer_id) {
+        if (probe_coordinator || connected_probe_source) {
+            workers->setProbeRefreshHint([this](const ub::ProbePathKey& key) {
                 if (probe_coordinator) {
-                    probe_coordinator->noteBusinessPathError(peer_id);
+                    probe_coordinator->noteBusinessPathError(key.segment_id);
+                }
+                if (connected_probe_source) {
+                    connected_probe_source->noteBusinessPathError(key);
                 }
             });
         }

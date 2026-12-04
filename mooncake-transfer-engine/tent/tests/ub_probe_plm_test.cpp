@@ -157,6 +157,34 @@ TEST(UbProbeLinkManagerTest, DynamicEdgesAllowAnEmptyStartupGraph) {
     EXPECT_EQ(plm.stats().path_state_eligible, 1U);
 }
 
+TEST(UbProbeLinkManagerTest, LearnedEdgeProbesOnlyAfterBusinessPathFault) {
+    TestClock clock;
+    auto params = defaultParams();
+    params.dynamic_edges = true;
+    params.monitor_connected_paths = false;
+    ProbeLinkManager plm(params, clock.clock());
+    ASSERT_TRUE(plm.initialize(makeGraph({makePortSupply(0, 1)}, {})).ok());
+
+    ProbeEvent added;
+    added.kind = ProbeEventKind::kEdgeAdded;
+    added.graph_epoch = 1;
+    added.event_seq = 1;
+    added.edge = makeEdgeSupply(0, 10, 0);
+    ASSERT_TRUE(plm.onPoolAvailabilityChange(added).ok());
+    EXPECT_TRUE(plm.pendingActions(clock.now()).empty());
+
+    plm.onBusinessPathSuccess(makeEvidence(0, 10, 0), clock.now());
+    clock.advance(3 * kIntervalNs);
+    EXPECT_TRUE(plm.pendingActions(clock.now()).empty());
+
+    plm.onBusinessPathError(makeEvidence(0, 10, 0),
+                            BusinessErrorKind::kPathFault, clock.now());
+    EXPECT_EQ(plm.campaignCount(), 1U);
+    const auto actions = plm.pendingActions(clock.now());
+    ASSERT_EQ(actions.size(), 1U);
+    EXPECT_EQ(actions[0].version.path, added.edge->version.path);
+}
+
 TEST(UbProbeLinkManagerTest, EmptyGraphStillFailsClosedWithoutDynamicEdges) {
     TestClock clock;
     ProbeLinkManager plm(defaultParams(), clock.clock());

@@ -1029,8 +1029,8 @@ Status SendJettyPool::beginAsyncRetire(const PooledLeaseIdentity& identity,
             // already ran; the lease settles through phase two. The answer
             // still tells the caller whether a fence proof is coming: a
             // phase-one member whose chain ended without publishing one
-            // (registration failed, chain quarantined it) must not be waited
-            // for, so the caller falls back instead (R2).
+            // (registration failed, chain quarantined it) returns non-OK.
+            // Its request resources stay pinned; no synchronous fallback.
             if (member->state == PoolMemberState::kDraining ||
                 member->state == PoolMemberState::kFlushing) {
                 return Status::OK();
@@ -1319,7 +1319,10 @@ void SendJettyPool::finishDelete(const std::shared_ptr<PoolMember>& member,
                                      DeleteOutcome outcome) {
     switch (outcome.kind) {
         case DeleteOutcome::Kind::kConsumed: {
-            ++delete_consumed_;
+            if (!member->native_destruction_proven) {
+                member->native_destruction_proven = true;
+                ++delete_consumed_;
+            }
             // No release without evidence: the tombstone entry is erased only
             // now that the provider proved destruction.
             if (!eraseTombstoneForProvenDestruction(*member)) {
@@ -1607,6 +1610,10 @@ Status SendJettyPool::drainIdleImpl() {
     }
     // Installation rollback/direct pools have no live poll/controller chain.
     // These calls stay on the remote baseline's pinned shutdown task.
+    // Retry only records that existed at the start of this pass. Controller,
+    // worker and idle cleanup failures stay queued for a later attempt instead
+    // of immediately repeating provider calls or full-table bookkeeping.
+    auto to_destroy = takeDeleteRetries();
     // Shutdown fallback (design §11.3): every in-flight asynchronous drain
     // degrades to the synchronous quiesce fence, and only a proven fence is
     // allowed to release the member. Leftover entries are quarantined below.
@@ -1614,8 +1621,6 @@ Status SendJettyPool::drainIdleImpl() {
     // The pump is now fenced, so it cannot enqueue into a worker being joined
     // or reset. Join only after the last controller-to-pool callback.
     stopWorkers();
-    CHECK_STATUS(drainQuarantinedImpl());
-    std::vector<std::shared_ptr<PoolMember>> to_destroy;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         // A drain that never reached DELETE_READY by the shutdown barrier keeps
@@ -1630,13 +1635,6 @@ Status SendJettyPool::drainIdleImpl() {
             quarantined_.push_back(std::move(member));
         }
         draining_.clear();
-        for (auto& entry : retained_) {
-            auto member = entry.second;
-            member->retire_reason = "retained delete at shutdown";
-            to_destroy.push_back(std::move(member));
-        }
-        retained_.clear();
-        delete_retry_at_ns_.clear();
         for (auto& entry : buckets_) {
             for (auto& member : entry.second.idle) {
                 member->retire_reason = "drain idle";
@@ -1777,28 +1775,24 @@ Status SendJettyPool::drainQuarantined() {
     return drainQuarantinedImpl();
 }
 
-Status SendJettyPool::drainQuarantinedImpl() {
+std::vector<std::shared_ptr<PoolMember>> SendJettyPool::takeDeleteRetries() {
     std::vector<std::shared_ptr<PoolMember>> candidates;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         candidates = std::move(quarantined_);
         quarantined_.clear();
-        // A shutdown drain is the last chance for a retained delete; it goes
-        // through the same classified path, so a provider that still says
-        // "valid" simply keeps the member.
+        // Each retained owner gets at most one retry in this snapshot.
         for (auto& entry : retained_) {
             candidates.push_back(std::move(entry.second));
         }
         retained_.clear();
         delete_retry_at_ns_.clear();
     }
-    for (auto& member : candidates) {
-        member->state = PoolMemberState::kDeleting;
-        const DeleteOutcome outcome = resetAndDeleteMember(*member);
-        // kRetained during shutdown parks the member in retained_ again, which
-        // then still holds the handle and budget: no release without proof.
-        finishDelete(member, outcome);
-    }
+    return candidates;
+}
+
+Status SendJettyPool::drainQuarantinedImpl() {
+    destroyRetired(takeDeleteRetries());
     return Status::OK();
 }
 
