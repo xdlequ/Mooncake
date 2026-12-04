@@ -3241,9 +3241,9 @@ TEST(UbRmPoolTest, TransportRunsSelfReadWriteThroughPooledSendPool) {
     // the previous return's settlement legally create a deficit member, which
     // would make the createJettyCalls assertions depend on return timing.
     config->set("transports/ub/jetty_pool/business_desired_serving", 1);
-    // This test pins exact createJettyCalls counters; keep the pool
-    // demand-driven so the background refill cannot top up asynchronously.
-    config->set("transports/ub/send_pool/background_refill", false);
+    // Pooled RM requires the background executors. Install prefills the single
+    // serving member and refill keeps that ceiling, so createJettyCalls below
+    // only ever counts the endpoint Jetty on the hot path.
     setPhysicalOnlyIdentity(*config, device);
 
     UbTransport transport(adapter);
@@ -3253,9 +3253,9 @@ TEST(UbRmPoolTest, TransportRunsSelfReadWriteThroughPooledSendPool) {
     ASSERT_TRUE(install_status.ok()) << install_status.ToString();
     EXPECT_EQ(adapter->openContextCalls(), 1U);
 
-    // Install creates no Jetty: the endpoint set and pooled members are both
-    // created lazily on first use.
-    EXPECT_EQ(adapter->createJettyCalls(), 0U);
+    // S2: install synchronously prefills desired_serving pooled members; the
+    // endpoint Jetty is still created lazily on first use.
+    EXPECT_EQ(adapter->createJettyCalls(), 1U);
 
     std::array<char, 64> source{};
     std::array<char, 64> target{};
@@ -3396,7 +3396,6 @@ TEST(UbRmPoolTest, PooledSendPublishesAndChargesPathVersion) {
     config->set("transports/ub/slice_timeout_ms", 1000);
     config->set("transports/ub/endpoint_cooldown_ms", 100);
     config->set("transports/ub/jetty_pool/enable", true);
-    config->set("transports/ub/send_pool/background_refill", false);
     setPhysicalOnlyIdentity(*config, device);
 
     // Keep the default six send Jettys: the shared receive target must still
@@ -3561,7 +3560,6 @@ TEST(UbRmPoolTest, PooledAttemptPostsExactlyOneWrPerAttempt) {
     config->set("transports/ub/endpoint_cooldown_ms", 100);
     config->set("transports/ub/jetty_pool/enable", true);
     config->set("transports/ub/send_pool/desired_per_context", 2);
-    config->set("transports/ub/send_pool/background_refill", false);
     setPhysicalOnlyIdentity(*config, device);
 
     UbTransport transport(adapter);
@@ -3669,7 +3667,6 @@ TEST(UbRmPoolTest, PooledZeroAcceptRollsBackAdmissionAndRetriesSameMember) {
     config->set("transports/ub/endpoint_cooldown_ms", 100);
     config->set("transports/ub/jetty_pool/enable", true);
     config->set("transports/ub/send_pool/desired_per_context", 1);
-    config->set("transports/ub/send_pool/background_refill", false);
     setPhysicalOnlyIdentity(*config, device);
 
     UbTransport transport(adapter);
@@ -3788,7 +3785,6 @@ TEST(UbRmPoolTest, PooledTaskPermitMissDefersWithoutRetryCharge) {
     config->set("transports/ub/endpoint_cooldown_ms", 100);
     config->set("transports/ub/jetty_pool/enable", true);
     config->set("transports/ub/send_pool/desired_per_context", 2);
-    config->set("transports/ub/send_pool/background_refill", false);
     // K=1: one task may hold exactly one inflight attempt at a time.
     config->set("transports/ub/task_max_inflight_attempts", 1);
     setPhysicalOnlyIdentity(*config, device);
@@ -4043,11 +4039,9 @@ static void runPooledLengthMismatchCase(int32_t delta) {
     config->set("transports/ub/endpoint_cooldown_ms", 100);
     config->set("transports/ub/jetty_pool/enable", true);
     config->set("transports/ub/jetty_pool/business_desired_serving", 1);
-    // The retirement wakes the background refill, which legitimately restores
-    // the pool's serving capacity; that is not a retry of the failed attempt.
-    // Keep refill off so createJettyCalls measures only the endpoint Jetty and
-    // the leased member, as the hot-path invariant below states.
-    config->set("transports/ub/send_pool/background_refill", false);
+    // Pooled RM requires background refill. The retirement wakes it, so the
+    // replacement member is legitimate and the create count below is a lower
+    // bound instead of an exact hot-path count.
     setPhysicalOnlyIdentity(*config, device);
 
     UbTransport transport(adapter);
@@ -4117,10 +4111,9 @@ static void runPooledLengthMismatchCase(int32_t delta) {
     EXPECT_GE(adapter->deleteJettyCalls(), 1U)
         << "the length-mismatch member must be retired and deleted, never "
            "reused";
-    // One endpoint Jetty plus one pool member, and no replacement member:
-    // the length mismatch is permanent and not retryable, so nothing new is
-    // created on this hot path.
-    EXPECT_EQ(adapter->createJettyCalls(), 2U);
+    // One endpoint Jetty plus the prefilled member, plus any member the
+    // background refill may already have recreated to restore the ceiling.
+    EXPECT_GE(adapter->createJettyCalls(), 2U);
 
     ASSERT_TRUE(transport.freeSubBatch(batch).ok());
     EXPECT_TRUE(transport.uninstall().ok());
@@ -4381,11 +4374,9 @@ TEST(UbRmPoolTest, PooledZeroAcceptContradictedByRealCqeRetiresMember) {
     config->set("transports/ub/endpoint_cooldown_ms", 100);
     config->set("transports/ub/jetty_pool/enable", true);
     config->set("transports/ub/jetty_pool/business_desired_serving", 1);
-    // The contradicted member's retirement wakes the background refill, which
-    // restores serving capacity; that is not a hot-path replacement for the
-    // failed attempt. Keep refill off so createJettyCalls stays at endpoint
-    // Jetty plus leased member.
-    config->set("transports/ub/send_pool/background_refill", false);
+    // Pooled RM requires background refill. The contradicted member's
+    // retirement wakes it, so a replacement member is legitimate; the create
+    // count below is a lower bound.
     setPhysicalOnlyIdentity(*config, device);
 
     UbTransport transport(adapter);
@@ -4460,9 +4451,9 @@ TEST(UbRmPoolTest, PooledZeroAcceptContradictedByRealCqeRetiresMember) {
     EXPECT_GE(adapter->deleteJettyCalls(), 1U)
         << "the contradicted member must be isolated and deleted, never "
            "recycled";
-    EXPECT_EQ(adapter->createJettyCalls(), 2U)
-        << "no replacement member: the contradiction is not a retryable "
-           "capacity miss";
+    EXPECT_GE(adapter->createJettyCalls(), 2U)
+        << "the endpoint Jetty plus the prefilled member, plus any replacement "
+           "the background refill legitimately recreated";
 
     ASSERT_TRUE(transport.freeSubBatch(batch).ok());
     EXPECT_TRUE(transport.uninstall().ok());
@@ -4662,8 +4653,9 @@ TEST(UbRmPoolTest, PerContextProfilesKeepHeterogeneousPriorityAndMask) {
     const auto install_status =
         transport.install(mutable_segment_name, control, topology, config);
     ASSERT_TRUE(install_status.ok()) << install_status.ToString();
-    // Install stays lazy: no Jetty exists before the first business attempt.
-    EXPECT_EQ(adapter->createJettyCalls(), 0U);
+    // S2: install synchronously prefills desired_serving members per Context,
+    // so the two selected ports own four pooled members before the first WR.
+    EXPECT_EQ(adapter->createJettyCalls(), 4U);
 
     // A 64-byte WRITE splits into four 16-byte slices across the two local
     // ports, so both Contexts resolve endpoints and register their PoolKeys.

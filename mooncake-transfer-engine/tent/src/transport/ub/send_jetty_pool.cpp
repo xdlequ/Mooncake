@@ -176,7 +176,10 @@ Status SendJettyPool::prefill(const PoolKey& key, size_t count) {
                     "pool stopped during prefill");
                 break;
             }
-            ++buckets_[key].creating;
+            if (!reserveCreationLocked(buckets_[key])) {
+                result = Status::TooManyRequests("pool key ownership limit");
+                break;
+            }
         }
         result = createAndPublish(key);
         if (!result.ok()) break;
@@ -193,6 +196,38 @@ Status SendJettyPool::prefill(const PoolKey& key, size_t count) {
     }
     if (!rollback.empty()) destroyRetired(std::move(rollback));
     return result;
+}
+
+size_t SendJettyPool::ownedCountLocked(PoolBucket& bucket) const {
+    size_t count = 0;
+    for (auto it = bucket.members.begin(); it != bucket.members.end();) {
+        auto member = it->lock();
+        if (!member || member->state == PoolMemberState::kDestroyed) {
+            it = bucket.members.erase(it);
+        } else {
+            ++count;
+            ++it;
+        }
+    }
+    return count;
+}
+
+bool SendJettyPool::reserveCreationLocked(PoolBucket& bucket) {
+    const size_t extra =
+        options_.refill_extra_size == std::numeric_limits<size_t>::max()
+            ? options_.desired_serving
+            : options_.refill_extra_size;
+    if (extra > std::numeric_limits<size_t>::max() - options_.desired_serving)
+        return false;
+    const size_t limit = options_.desired_serving + extra;
+    if (!bucket.identity_capacity && options_.tombstones) {
+        bucket.identity_capacity = options_.tombstones->reserveCapacity(limit);
+        if (!bucket.identity_capacity) return false;
+    }
+    const size_t owned = ownedCountLocked(bucket);
+    if (owned >= limit || bucket.creating >= limit - owned) return false;
+    ++bucket.creating;
+    return true;
 }
 
 uint64_t SendJettyPool::refillOne(const PoolKey& key) {
@@ -218,7 +253,7 @@ uint64_t SendJettyPool::refillOne(const PoolKey& key) {
             bucket.idle.size() + bucket.in_use >= options_.desired_serving) {
             return scheduleAfter(interval);
         }
-        ++bucket.creating;
+        if (!reserveCreationLocked(bucket)) return scheduleAfter(interval);
     }
     const Status created = createAndPublish(key);
     bool ready = false;
@@ -392,22 +427,9 @@ Status SendJettyPool::tryLease(const PoolKey& pool_key,
 }
 
 bool SendJettyPool::admissionBlockedLocked() const {
-    if (quarantine_backpressure_) return true;
-    // A full tombstone table is the same recovery-budget exhaustion as a full
-    // quarantine: eraseTombstone would fail for the next unproven owner and
-    // its budget could never be released, so admission stops here too (design
-    // §7.2, mirrored from refillOne()). The table is shared across pools, so
-    // it is read live instead of trusting the cached flag.
-    if (tombstone_backpressure_ ||
-        (options_.tombstones != nullptr && options_.tombstones->full())) {
-        return true;
-    }
-    // Design §9.2 runtime brake: once the drain controller proved that the
-    // provider cannot drain, admitting new slices would only build up members
-    // that can never be retired. Stop admission instead of relying on the
-    // quarantine budget to notice.
-    return drain_controller_ != nullptr &&
-           !drain_controller_->asyncDrainSupported();
+    // Each Key owns its retirement capacity; native device limits remain
+    // shared.
+    return false;
 }
 
 void SendJettyPool::refreshBackpressureLocked() {
@@ -432,6 +454,7 @@ bool SendJettyPool::noteTombstoneLocked(
     stone.error_epoch = member->error_epoch;
     stone.responsibility = Responsibility::kUnknown;
     stone.budget_hold = member->budget.quantities.jetties;
+    stone.capacity_reservation = buckets_[member->pool_key].identity_capacity;
     if (options_.tombstones->insert(stone).ok()) {
         member->tombstone_recorded = true;
         return true;
@@ -455,6 +478,11 @@ bool SendJettyPool::eraseTombstoneForProvenDestruction(PoolMember& member) {
         stone.error_epoch = member.error_epoch;
         stone.responsibility = Responsibility::kUnknown;
         stone.budget_hold = member.budget.quantities.jetties;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stone.capacity_reservation =
+                buckets_[member.pool_key].identity_capacity;
+        }
         if (!options_.tombstones->insert(stone).ok()) {
             ++tombstone_insert_failures_;
             std::lock_guard<std::mutex> lock(mutex_);
@@ -546,15 +574,11 @@ Status SendJettyPool::createAndPublish(const PoolKey& pool_key) {
         // quarantined_ (INV-BUD-1/INV-1). The caller must not delete the Jetty
         // or release the reservation before it runs.
         const Status retired = retireUnpublished(
-            std::move(jetty), std::move(*reservation), pool_key);
+            std::move(jetty), std::move(*reservation), pool_key, jfc_index);
         if (!retired.ok()) {
             create_failures_unproven_.fetch_add(1, std::memory_order_relaxed);
         }
         std::lock_guard<std::mutex> lock(mutex_);
-        auto bucket = buckets_.find(pool_key);
-        if (bucket != buckets_.end() && bucket->second.creating > 0) {
-            --bucket->second.creating;
-        }
         ++create_failures_;
         noteCreateFailureLocked(pool_key);
         LOG_EVERY_N(WARNING, 100)
@@ -572,13 +596,10 @@ Status SendJettyPool::createAndPublish(const PoolKey& pool_key) {
     // (RESET-before-delete only when valid) and the budget is released only
     // once destruction is proven. tryLease then defers this round.
     if (!jetty || !jetty->valid() || jetty->id() == 0) {
-        retireUnpublished(std::move(jetty), std::move(*reservation),
-                          pool_key);
+        const Status retired = retireUnpublished(
+            std::move(jetty), std::move(*reservation), pool_key, jfc_index);
+        if (!retired.ok()) ++create_failures_unproven_;
         std::lock_guard<std::mutex> lock(mutex_);
-        auto bucket = buckets_.find(pool_key);
-        if (bucket != buckets_.end() && bucket->second.creating > 0) {
-            --bucket->second.creating;
-        }
         ++create_failures_;
         noteCreateFailureLocked(pool_key);
         return Status::InternalError(
@@ -591,10 +612,6 @@ Status SendJettyPool::createAndPublish(const PoolKey& pool_key) {
     bool publish = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        auto bucket = buckets_.find(pool_key);
-        if (bucket != buckets_.end() && bucket->second.creating > 0) {
-            --bucket->second.creating;
-        }
         if (!stopping_) {
             member = std::make_shared<PoolMember>();
             member->lane = PoolLaneKey{jetty->id(), next_lane_generation_++};
@@ -606,6 +623,8 @@ Status SendJettyPool::createAndPublish(const PoolKey& pool_key) {
             const Status activated =
                 budget_->transition(member->budget, BudgetObjectState::kActive);
             if (activated.ok()) {
+                --buckets_[pool_key].creating;
+                buckets_[pool_key].members.push_back(member);
                 buckets_[pool_key].idle.push_back(member);  // LIFO tail
                 ++created_members_;
                 clearCreateBackoffLocked(pool_key);
@@ -632,8 +651,8 @@ Status SendJettyPool::createAndPublish(const PoolKey& pool_key) {
     JettyPtr doomed =
         member != nullptr ? std::move(member->jetty) : std::move(jetty);
     if (member != nullptr) reservation = std::move(member->budget);
-    const Status retired =
-        retireUnpublished(std::move(doomed), std::move(*reservation), pool_key);
+    const Status retired = retireUnpublished(
+        std::move(doomed), std::move(*reservation), pool_key, jfc_index);
     if (!retired.ok()) {
         create_failures_unproven_.fetch_add(1, std::memory_order_relaxed);
     }
@@ -643,7 +662,43 @@ Status SendJettyPool::createAndPublish(const PoolKey& pool_key) {
 
 Status SendJettyPool::retireUnpublished(JettyPtr jetty,
                                         BudgetReservation reservation,
-                                        const PoolKey& pool_key) {
+                                        const PoolKey& pool_key,
+                                        size_t jfc_index) {
+    // A late/partially allocated runtime object owns a shared JFC too. Never
+    // use the blocking quiesce path on the shared refill thread: normal Poll
+    // must observe its marker while the controller advances the same chain.
+    if (options_.async_drain && options_.background_delete && jetty) {
+        auto controller = drainController();
+        if (controller) {
+            auto member = std::make_shared<PoolMember>();
+            member->pool_key = pool_key;
+            member->jetty = std::move(jetty);
+            member->budget = std::move(reservation);
+            member->jfc_index = jfc_index;
+            member->retire_reason = "unpublished runtime creation";
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                member->lane =
+                    PoolLaneKey{member->jetty->id(), next_lane_generation_++};
+                member->error_epoch = 1;
+                member->state = PoolMemberState::kDraining;
+                (void)budget_->transition(member->budget,
+                                          BudgetObjectState::kQuarantined);
+                auto& bucket = buckets_[pool_key];
+                if (bucket.creating > 0) --bucket.creating;
+                bucket.members.push_back(member);
+                noteTombstoneLocked(member);
+                draining_[member->lane.lane_generation] = member;
+            }
+            const DrainRequest request{member->lane, pool_key,
+                                       member->error_epoch, jfc_index, true};
+            const Status begun = controller->beginDrain(request);
+            if (!begun.ok())
+                (void)quarantineDrain(member->lane, begun.ToString());
+            return Status::TooManyRequests(
+                "unpublished Jetty retained by asynchronous retirement");
+        }
+    }
     // Destroys a Jetty that never published (failed or stopped creation).
     // A live handle must pass the provider's retirement state machine
     // (READY -> ERROR -> flush fence -> RESET) before delete; a partially
@@ -653,6 +708,8 @@ Status SendJettyPool::retireUnpublished(JettyPtr jetty,
     // READY -> RESET rejection.
     budget_->transition(reservation, BudgetObjectState::kQuarantined);
     Status destroyed = Status::OK();
+    bool fence_proven = false;
+    bool reset_done = false;
     if (jetty != nullptr) {
         if (jetty->valid()) {
             const Status fenced = adapter_->quiesceJettyAndDefer(
@@ -660,7 +717,9 @@ Status SendJettyPool::retireUnpublished(JettyPtr jetty,
             if (!fenced.ok()) {
                 destroyed = fenced;
             } else {
+                fence_proven = true;
                 const Status reset = adapter_->resetJetty(jetty);
+                reset_done = reset.ok();
                 destroyed = reset.ok() ? adapter_->deleteJetty(jetty) : reset;
             }
         } else {
@@ -668,6 +727,10 @@ Status SendJettyPool::retireUnpublished(JettyPtr jetty,
         }
     }
     if (destroyed.ok()) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            --buckets_[pool_key].creating;
+        }
         const Status released =
             budget_->releaseAfterProvenDestruction(reservation, true);
         if (!released.ok()) {
@@ -687,7 +750,14 @@ Status SendJettyPool::retireUnpublished(JettyPtr jetty,
     member->budget = std::move(reservation);
     member->state = PoolMemberState::kQuarantined;
     member->retire_reason = "unpublished creation retired";
+    member->fence_proven = fence_proven;
+    member->reset_done = reset_done;
     std::lock_guard<std::mutex> lock(mutex_);
+    member->lane = PoolLaneKey{member->jetty ? member->jetty->id() : 0,
+                               next_lane_generation_++};
+    auto& bucket = buckets_[pool_key];
+    if (bucket.creating > 0) --bucket.creating;
+    bucket.members.push_back(member);
     noteTombstoneLocked(member);
     quarantined_.push_back(std::move(member));
     refreshBackpressureLocked();
@@ -705,6 +775,7 @@ Status SendJettyPool::returnOnce(SliceJettyLease lease,
 
     std::vector<std::shared_ptr<PoolMember>> to_destroy;
     size_t idle_after = 0;
+    bool register_drain = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (member->async_retire_started) {
@@ -739,6 +810,8 @@ Status SendJettyPool::returnOnce(SliceJettyLease lease,
             member->lease_attempt = AttemptKey{};
             buckets_[member->pool_key].idle.push_front(member);  // LIFO head
         } else {
+            register_drain = options_.async_drain &&
+                             options_.background_delete && drain_controller_;
             retireMemberLocked(member,
                                stopping_ ? "pool stopping" : "gate failed");
             to_destroy = retired_;
@@ -774,6 +847,15 @@ Status SendJettyPool::returnOnce(SliceJettyLease lease,
             << " jetty=" << member->lane.jetty_id
             << " gate=" << (completion_gate_passed ? "pass" : "fail")
             << " idle_after=" << idle_after;
+    }
+    if (register_drain) {
+        auto controller = drainController();
+        const DrainRequest request{member->lane, member->pool_key,
+                                   member->error_epoch, member->jfc_index,
+                                   true};
+        const Status status = controller->beginDrain(request);
+        if (!status.ok())
+            (void)quarantineDrain(member->lane, status.ToString());
     }
     if (!to_destroy.empty()) destroyRetired(std::move(to_destroy));
     return Status::OK();
@@ -819,6 +901,10 @@ Status SendJettyPool::retireFaulted(SliceJettyLease lease,
         }
         ++total_returns_;
         member->retire_reason = reason.empty() ? "fault" : reason;
+        // false explicitly means the caller already supplied a native fence.
+        if (!fence_hardware && options_.async_drain &&
+            options_.background_delete)
+            member->fence_proven = true;
         // Leave kInUse and raise the epoch *before* the fence: no claim may
         // succeed on a member whose hardware is being retired. This is also the
         // PostGate close the asynchronous chain requires (§4.4/§5.3 ①).
@@ -1159,7 +1245,15 @@ void SendJettyPool::retireMemberLocked(std::shared_ptr<PoolMember> member,
     // pool mutex provides the atomicity; the value is never written elsewhere.
     ++member->error_epoch;
     noteTombstoneLocked(member);
-    enqueueRetirementLocked(std::move(member));
+    if (options_.async_drain && options_.background_delete &&
+        drain_controller_) {
+        (void)budget_->transition(member->budget,
+                                  BudgetObjectState::kQuarantined);
+        draining_[member->lane.lane_generation] = member;
+        ++drain_begin_;
+    } else {
+        enqueueRetirementLocked(std::move(member));
+    }
 }
 
 void SendJettyPool::destroyRetired(
@@ -1188,7 +1282,7 @@ DeleteOutcome SendJettyPool::resetAndDeleteMember(PoolMember& member) {
     // generation, so the hot path only resets; a member that never got a proof
     // (idle shutdown retirement, a fault without a drain, a quarantined retry)
     // runs the fence here.
-    if (options_.reset_before_delete && jetty->valid()) {
+    if (options_.reset_before_delete && jetty->valid() && !member.reset_done) {
         if (!member.fence_proven) {
             const Status fenced = adapter_->quiesceJettyAndDefer(
                 jetty, options_.retire_timeout_ms);
@@ -1213,6 +1307,7 @@ DeleteOutcome SendJettyPool::resetAndDeleteMember(PoolMember& member) {
             return outcome;
         }
     }
+    member.reset_done = true;
     outcome = adapter_->deleteJettyWithOutcome(jetty);
     if (outcome.kind != DeleteOutcome::Kind::kConsumed) {
         member.jetty = std::move(jetty);
@@ -1280,16 +1375,12 @@ void SendJettyPool::finishDelete(const std::shared_ptr<PoolMember>& member,
         }
         case DeleteOutcome::Kind::kRetained: {
             // The provider explicitly says the handle is still valid. Retry
-            // after an exponential backoff; the owner, tombstone and budget
+            // after the fixed retry interval; the owner, tombstone and budget
             // stay exactly where they are.
             ++delete_retained_;
-            const uint32_t capped =
-                std::min<uint32_t>(++member->delete_retry_attempts, 10);
-            uint64_t delay_ms =
+            ++member->delete_retry_attempts;
+            const uint64_t delay_ms =
                 std::max<uint32_t>(1, options_.refill_interval_ms);
-            delay_ms =
-                std::min<uint64_t>(delay_ms << capped,
-                                   std::max<uint32_t>(1, options_.cooldown_ms));
             std::lock_guard<std::mutex> lock(mutex_);
             member->state.store(PoolMemberState::kDeleteReady,
                                 std::memory_order_release);
@@ -1437,6 +1528,10 @@ bool SendJettyPool::stopping() const {
 }
 
 Status SendJettyPool::drainIdle() {
+    return drainIdle(options_.stop_timeout_ms);
+}
+
+Status SendJettyPool::drainIdle(uint32_t wait_budget_ms) {
     beginStop();
     auto owner = weak_from_this().lock();
     // Destruction/direct stack users cannot transfer ownership to a task.
@@ -1484,8 +1579,8 @@ Status SendJettyPool::drainIdle() {
             attempt = shutdown_attempt_;
         }
     }
-    if (attempt->result.wait_for(std::chrono::milliseconds(
-            options_.stop_timeout_ms)) != std::future_status::ready) {
+    if (attempt->result.wait_for(std::chrono::milliseconds(wait_budget_ms)) !=
+        std::future_status::ready) {
         return Status::TooManyRequests(
             "Jetty pool stop budget expired; shutdown work and ownership "
             "remain retained for retry");
@@ -1493,7 +1588,10 @@ Status SendJettyPool::drainIdle() {
     const Status result = attempt->result.get();
     {
         std::lock_guard<std::mutex> lock(shutdown_mutex_);
-        if (shutdown_attempt_ == attempt) shutdown_attempt_.reset();
+        // A stopped pool cannot acquire new responsibility after a successful
+        // barrier. Reuse that receipt; only failed attempts may be restarted.
+        if (!result.ok() && shutdown_attempt_ == attempt)
+            shutdown_attempt_.reset();
     }
     return result;
 }
@@ -1503,6 +1601,12 @@ Status SendJettyPool::drainIdleImpl() {
     // outside the caller's stop budget and outside all process-wide locks.
     JettyRefillCoordinator::instance().waitForPool(this);
     std::lock_guard<std::recursive_mutex> lifecycle(refill_lifecycle_mutex_);
+    if (options_.async_drain && options_.background_delete &&
+        drainController()) {
+        return drainAsynchronously();
+    }
+    // Installation rollback/direct pools have no live poll/controller chain.
+    // These calls stay on the remote baseline's pinned shutdown task.
     // Shutdown fallback (design §11.3): every in-flight asynchronous drain
     // degrades to the synchronous quiesce fence, and only a proven fence is
     // allowed to release the member. Leftover entries are quarantined below.
@@ -1510,6 +1614,7 @@ Status SendJettyPool::drainIdleImpl() {
     // The pump is now fenced, so it cannot enqueue into a worker being joined
     // or reset. Join only after the last controller-to-pool callback.
     stopWorkers();
+    CHECK_STATUS(drainQuarantinedImpl());
     std::vector<std::shared_ptr<PoolMember>> to_destroy;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -1541,7 +1646,6 @@ Status SendJettyPool::drainIdleImpl() {
         }
     }
     destroyRetired(std::move(to_destroy));
-    CHECK_STATUS(drainQuarantinedImpl());
 
     // Post-condition (design §11, RC-03): the shutdown barrier only counts as a
     // success when nothing is left whose destruction is unproven: a quarantined
@@ -1556,7 +1660,11 @@ Status SendJettyPool::drainIdleImpl() {
         std::lock_guard<std::mutex> lock(mutex_);
         unproven = unprovenLocked().total();
     }
-    if (unproven == 0) return Status::OK();
+    if (unproven == 0) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (auto& [_, bucket] : buckets_) bucket.identity_capacity.reset();
+        return Status::OK();
+    }
     // Fail closed: every handle, tombstone and budget charge stays owned so the
     // caller keeps the ownership graph and retries instead of closing the
     // parent JFC under live members.
@@ -1568,6 +1676,68 @@ Status SendJettyPool::drainIdleImpl() {
     return Status::InternalError(std::move(message));
 }
 
+Status SendJettyPool::drainAsynchronously() {
+    auto controller = drainController();
+    // A prior failed barrier joined the controller and delete worker. An
+    // explicit retry reuses the baseline cleanup on this pinned task; it must
+    // not restart background native work or retry a fresh failure twice.
+    if (!controller->running()) CHECK_STATUS(drainQuarantinedImpl());
+    std::vector<DrainRequest> requests;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (auto& [key, bucket] : buckets_) {
+            for (auto& member : bucket.idle) {
+                member->state = PoolMemberState::kDraining;
+                member->retire_reason = "shutdown";
+                ++member->error_epoch;
+                noteTombstoneLocked(member);
+                (void)budget_->transition(member->budget,
+                                          BudgetObjectState::kQuarantined);
+                draining_[member->lane.lane_generation] = member;
+                requests.push_back(DrainRequest{member->lane, key,
+                                                member->error_epoch,
+                                                member->jfc_index, true});
+            }
+            bucket.idle.clear();
+        }
+    }
+    for (const auto& request : requests) {
+        const Status status = controller->beginDrain(request);
+        if (!status.ok())
+            (void)quarantineDrain(request.lane, status.ToString());
+    }
+    // The remote baseline owns this task and bounds caller waits. Missing
+    // markers retain that same task and all dependencies; retries never start
+    // a second native drain.
+    bool isolated = false;
+    for (;;) {
+        (void)retryRetainedDeletes();
+        bool complete = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            const auto counts = unprovenLocked();
+            isolated = counts.quarantined != 0 && counts.draining == 0 &&
+                       counts.deleting == 0 && counts.in_use == 0 &&
+                       counts.creating == 0 && counts.retained == 0 &&
+                       counts.async_outstanding == 0;
+            complete = counts.total() == 0;
+        }
+        if (complete || isolated) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    controller->stop();
+    stopWorkers();
+    if (isolated) {
+        return Status::TooManyRequests(
+            "pooled shutdown retains locally isolated members");
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (auto& [_, bucket] : buckets_) bucket.identity_capacity.reset();
+    }
+    return Status::OK();
+}
+
 size_t SendJettyPool::unprovenCount() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return unprovenLocked().total() +
@@ -1576,6 +1746,16 @@ size_t SendJettyPool::unprovenCount() const {
 
 SendJettyPool::UnprovenCounts SendJettyPool::unprovenLocked() const {
     UnprovenCounts counts;
+    for (const auto& [_, bucket] : buckets_) {
+        for (const auto& weak : bucket.members) {
+            auto member = weak.lock();
+            if (member &&
+                (member->state == PoolMemberState::kDeleting ||
+                 member->state == PoolMemberState::kDeleteReady) &&
+                retained_.count(member->lane.lane_generation) == 0)
+                ++counts.deleting;
+        }
+    }
     counts.draining = draining_.size();
     counts.quarantined = quarantined_.size();
     counts.retained = retained_.size();

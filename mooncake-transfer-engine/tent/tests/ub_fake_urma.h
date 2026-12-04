@@ -350,6 +350,13 @@ class FakeUrmaAdapter final : public UrmaAdapter {
     }
     Status quiesceJetty(const JettyPtr& jetty, uint32_t timeout_ms,
                         std::vector<Completion>& completions) override {
+        std::function<void()> quiesce_gate;
+        {
+            std::lock_guard<std::mutex> lock(hook_mutex_);
+            quiesce_gate = quiesce_gate_;
+        }
+        if (quiesce_gate) quiesce_gate();
+
         completions.clear();
         auto fake = std::dynamic_pointer_cast<FakeJetty>(jetty);
         if (!fake || !fake->valid() || timeout_ms == 0) {
@@ -446,6 +453,24 @@ class FakeUrmaAdapter final : public UrmaAdapter {
             if (it != injected_flush_.end()) {
                 out = std::move(it->second);
                 injected_flush_.erase(it);
+            }
+        }
+        // ERROR flush recovers only this Jetty's accepted WRs. Model the same
+        // per-Jetty responsibility transfer as the native software SQ.
+        {
+            std::lock_guard<std::mutex> lock(pending_mutex_);
+            const bool drop = drop_next_quiesced_completion_.exchange(false) ||
+                              quiesce_drops_completions_.load();
+            for (auto it = pending_.begin(); it != pending_.end();) {
+                if (!it->jetty || it->jetty->id() != fake->id()) {
+                    ++it;
+                    continue;
+                }
+                if (!drop)
+                    out.push_back(Completion{CompletionCategory::ENDPOINT_ERROR,
+                                             0, it->request.token, 0,
+                                             fake->id()});
+                it = pending_.erase(it);
             }
         }
         for (const auto& completion : out) {
@@ -759,6 +784,10 @@ class FakeUrmaAdapter final : public UrmaAdapter {
     void dropNextQuiescedCompletion() {
         drop_next_quiesced_completion_.store(true, std::memory_order_release);
     }
+    void setQuiesceGate(std::function<void()> gate) {
+        std::lock_guard<std::mutex> lock(hook_mutex_);
+        quiesce_gate_ = std::move(gate);
+    }
     void failNextQuiesce() {
         fail_next_quiesce_.store(true, std::memory_order_release);
     }
@@ -1016,6 +1045,7 @@ class FakeUrmaAdapter final : public UrmaAdapter {
     mutable std::mutex hook_mutex_;
     std::function<void(uint64_t)> post_gate_;
     std::function<void(uint32_t, uint64_t)> modify_gate_;
+    std::function<void()> quiesce_gate_;
     std::atomic<uint64_t> injected_completions_{0};
     // Asynchronous drain state, guarded by drain_mutex_ (never taken by a
     // provider call).

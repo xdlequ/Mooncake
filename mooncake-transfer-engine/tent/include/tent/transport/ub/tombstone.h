@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <memory>
 #include <optional>
 #include <unordered_map>
 
@@ -28,6 +29,18 @@
 #include "tent/transport/ub/pool_key.h"
 
 namespace mooncake::tent::ub {
+
+class TombstoneTable;
+class TombstoneCapacityReservation {
+   public:
+    ~TombstoneCapacityReservation();
+
+   private:
+    friend class TombstoneTable;
+    std::weak_ptr<TombstoneTable> owner_;
+    size_t slots_ = 0;
+    size_t used_ = 0;  // guarded by the owning table mutex
+};
 
 // Whether the tombstone's owner is still responsible for the entity.
 enum class Responsibility : uint8_t {
@@ -59,11 +72,13 @@ struct JettyTombstone {
     // Native budget this entry still holds, in Jetty slots. Released only when
     // the entry is erased after proven destruction.
     uint64_t budget_hold = 0;
+    std::shared_ptr<TombstoneCapacityReservation> capacity_reservation;
 };
 
-class TombstoneTable {
+class TombstoneTable : public std::enable_shared_from_this<TombstoneTable> {
    public:
     explicit TombstoneTable(size_t capacity);
+    std::shared_ptr<TombstoneCapacityReservation> reserveCapacity(size_t slots);
 
     TombstoneTable(const TombstoneTable&) = delete;
     TombstoneTable& operator=(const TombstoneTable&) = delete;
@@ -108,7 +123,10 @@ class TombstoneTable {
 
    private:
     mutable std::mutex mutex_;
-    const size_t capacity_;
+    friend class TombstoneCapacityReservation;
+    void releaseCapacity(size_t slots);
+    size_t capacity_;
+    size_t reserved_free_ = 0;
     std::unordered_map<ResourceIdentity, JettyTombstone, ResourceIdentityHash>
         by_identity_;
     // (context_incarnation, kind, native_id) -> generation of the newest entry.

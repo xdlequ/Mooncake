@@ -140,34 +140,27 @@ TEST(UbTombstonePoolTest, FailedDestructionKeepsTombstoneAndBudget) {
               0U);
 }
 
-TEST(UbTombstonePoolTest, FullQuarantineBudgetStopsAdmission) {
-    PoolFixture fixture(/*jfc_count=*/1, /*desired_serving=*/1,
-                        /*credit_capacity=*/8, /*quarantine_budget=*/1);
+TEST(UbTombstonePoolTest, QuarantineBudgetDoesNotCloseAnotherKey) {
+    PoolFixture fixture(1, 1, 8, 1);
     LeaseWithCredit grant;
     ASSERT_TRUE(
         fixture.pool()
             .tryLease(PoolFixture::key(), PoolFixture::attempt(1), grant)
             .ok());
+    const auto jfc = grant.jfc_index;
+    const auto credit = grant.jfc_credit_token;
+    grant.lease = SliceJettyLease{};
+    fixture.pool().creditLedger()->release(jfc, credit);
+    EXPECT_EQ(fixture.pool().stats().quarantined_members, 1U);
+    auto other = PoolFixture::key();
+    ++other.priority;
+    ASSERT_TRUE(fixture.pool().prefill(other, 1).ok());
+    LeaseWithCredit healthy;
     ASSERT_TRUE(
-        fixture.pool().retireFaulted(std::move(grant.lease), "cqe error").ok());
-    // The member is deleted synchronously, so quarantine is empty again: leak
-    // one lease instead to fill the budget.
-    {
-        LeaseWithCredit leaked;
-        ASSERT_TRUE(
-            fixture.pool()
-                .tryLease(PoolFixture::key(), PoolFixture::attempt(2), leaked)
-                .ok());
-        // Dropping the lease without returning it quarantines the member.
-    }
-    const auto stats = fixture.pool().stats();
-    EXPECT_TRUE(stats.quarantine_backpressure);
-    LeaseWithCredit blocked;
-    EXPECT_TRUE(
-        fixture.pool()
-            .tryLease(PoolFixture::key(), PoolFixture::attempt(3), blocked)
-            .IsTooManyRequests());
-    EXPECT_GE(fixture.pool().stats().backpressure_rejections, 1U);
+        fixture.pool().tryLease(other, PoolFixture::attempt(2), healthy).ok());
+    ASSERT_TRUE(fixture.pool().returnOnce(std::move(healthy.lease), true).ok());
+    fixture.pool().creditLedger()->release(healthy.jfc_index,
+                                           healthy.jfc_credit_token);
 }
 
 TEST(UbTombstonePoolTest, RetirementFenceRunsBeforeDelete) {
@@ -252,13 +245,13 @@ TEST(TombstoneTableTest, SameEntityNewerGenerationSupersedes) {
 TEST(UbPoolBudgetTest, CreateFailureKeepsBudgetWhenDeleteFails) {
     auto table = std::make_shared<TombstoneTable>(/*capacity=*/8);
     PoolFixture fixture(/*jfc_count=*/1, /*desired_serving=*/1,
-                        /*credit_capacity=*/8, /*quarantine_budget=*/64, table);
+                        /*credit_capacity=*/8, /*quarantine_budget=*/64, table,
+                        /*prefill=*/false);
     fixture.adapter()->failNextCreateJettyWithHandle();
     fixture.adapter()->failNextDeleteJetty();
 
     LeaseWithCredit grant;
-    const Status status = fixture.pool().tryLease(
-        PoolFixture::key(), PoolFixture::attempt(1), grant);
+    const Status status = fixture.pool().prefill(PoolFixture::key(), 1);
     EXPECT_FALSE(status.ok());
 
     const auto stats = fixture.pool().stats();
@@ -277,17 +270,15 @@ TEST(UbPoolBudgetTest, CreateFailureKeepsBudgetWhenDeleteFails) {
 TEST(UbPoolBudgetTest, CreateFailureReleasesExactlyOnceWhenDeleteSucceeds) {
     auto table = std::make_shared<TombstoneTable>(/*capacity=*/8);
     PoolFixture fixture(/*jfc_count=*/1, /*desired_serving=*/1,
-                        /*credit_capacity=*/8, /*quarantine_budget=*/64, table);
+                        /*credit_capacity=*/8, /*quarantine_budget=*/64, table,
+                        /*prefill=*/false);
 
     // Two consecutive partial-handle failures: each reservation is released
     // by retireUnpublished and never by a second, caller-side path.
     for (int round = 0; round < 2; ++round) {
         fixture.adapter()->failNextCreateJettyWithHandle();
         LeaseWithCredit grant;
-        EXPECT_FALSE(fixture.pool()
-                         .tryLease(PoolFixture::key(),
-                                   PoolFixture::attempt(10 + round), grant)
-                         .ok());
+        EXPECT_FALSE(fixture.pool().prefill(PoolFixture::key(), 1).ok());
     }
 
     const auto stats = fixture.pool().stats();
@@ -304,15 +295,13 @@ TEST(UbPoolBudgetTest, CreateFailureReleasesExactlyOnceWhenDeleteSucceeds) {
 TEST(UbPoolBudgetTest, StoppedWhileCreatingUsesTheSingleCleanupPath) {
     auto table = std::make_shared<TombstoneTable>(/*capacity=*/8);
     PoolFixture fixture(/*jfc_count=*/1, /*desired_serving=*/1,
-                        /*credit_capacity=*/8, /*quarantine_budget=*/64, table);
+                        /*credit_capacity=*/8, /*quarantine_budget=*/64, table,
+                        /*prefill=*/false);
     fixture.adapter()->holdNextCreateJetty();
 
     Status status = Status::OK();
-    std::thread creator([&] {
-        LeaseWithCredit grant;
-        status = fixture.pool().tryLease(PoolFixture::key(),
-                                         PoolFixture::attempt(1), grant);
-    });
+    std::thread creator(
+        [&] { status = fixture.pool().prefill(PoolFixture::key(), 1); });
     for (int spin = 0; spin < 2000 && !fixture.adapter()->createGateWaiting();
          ++spin) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));

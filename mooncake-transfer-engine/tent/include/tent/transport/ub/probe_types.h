@@ -358,6 +358,7 @@ struct ProbeParams {
     uint64_t backoff_max_ms{30000};
     uint64_t timeout_ms{1000};
     uint32_t peer_budget{4};
+    uint32_t max_retired_generations_per_port{4};
     // Maximum concurrent probe WRs on one local port. Each port has one
     // dedicated probe Jetty and one dedicated MR slot, so the binding is a
     // port-level concurrency cap, not a peer-level one. Default 1 keeps the
@@ -432,7 +433,8 @@ struct ProbeParams {
         if (interval_ms == 0 || backoff_max_ms < interval_ms) return false;
         if (timeout_ms == 0 || timeout_ms > interval_ms) return false;
         if (peer_budget == 0 || failure_threshold == 0) return false;
-        if (max_inflight_per_port == 0) return false;
+        if (max_inflight_per_port == 0 || max_retired_generations_per_port == 0)
+            return false;
         // stop_on_recovery/recover_success_threshold/recover_success are fixed
         // values in W1; this struct rejects anything else so a later config
         // reader cannot silently accept a divergent value.

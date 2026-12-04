@@ -84,8 +84,8 @@ class ManualControlExecutor final : public ControlExecutor {
 // One pooled member with its drain chain attached to a manual executor.
 class DrainHarness {
    public:
-    explicit DrainHarness(bool async_drain = true,
-                          bool with_controller = true) {
+    explicit DrainHarness(bool async_drain = true, bool with_controller = true,
+                          size_t extra = 1, bool background_delete = false) {
         adapter_ = std::make_shared<fake::FakeUrmaAdapter>(fake::fakeDevice());
         (void)adapter_->initialize();
         adapter_->setAutoBindCreatedJetties(true);
@@ -104,6 +104,9 @@ class DrainHarness {
 
         SendJettyPoolOptions pool_options;
         pool_options.desired_serving = 1;
+        pool_options.refill_extra_size = extra;
+        pool_options.background_delete = background_delete;
+        pool_options.stop_timeout_ms = 20;
         pool_options.max_creating = 1;
         pool_options.retire_timeout_ms = 1000;
         pool_options.cooldown_ms = 1;
@@ -541,27 +544,47 @@ TEST(UbJettyDrainControllerTest, ModifyFailureQuarantines) {
     EXPECT_TRUE(harness.drainStats().async_drain_supported);
 }
 
-TEST(UbJettyDrainControllerTest, MissingMarkerTimesOutAndLateMarkerIsStale) {
+TEST(UbJettyDrainControllerTest, AsyncStopRetainsSameAttemptUntilLateMarker) {
+    DrainHarness harness(true, true, 1, true);
+    harness.pool().beginStop();
+    EXPECT_TRUE(harness.pool().drainIdle().IsTooManyRequests());
+    harness.pump();
+    EXPECT_EQ(harness.drainStats().drain_pending, 1U);
+    EXPECT_EQ(harness.adapter().quiesceCalls(), 0U);
+    EXPECT_EQ(harness.budget().snapshot(DrainHarness::kDeviceKey).total_jetties,
+              1U);
+    const auto member = harness.pool().memberStates();
+    ASSERT_EQ(member.size(), 1U);
+    EXPECT_TRUE(harness.controller().onEntityEvent(DrainHarness::marker(1), 0));
+    harness.pump();
+    Status stopped;
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    do {
+        stopped = harness.pool().drainIdle();
+    } while (!stopped.ok() && std::chrono::steady_clock::now() < deadline);
+    ASSERT_TRUE(stopped.ok()) << stopped.ToString();
+    EXPECT_EQ(harness.drainStats().drain_begin, 1U);
+    EXPECT_EQ(harness.budget().snapshot(DrainHarness::kDeviceKey).total_jetties,
+              0U);
+}
+
+TEST(UbJettyDrainControllerTest, MissingMarkerWaitsAndLateMarkerCompletes) {
     DrainHarness harness;
     ASSERT_TRUE(harness.retireFaulted().ok());
     const uint32_t jetty_id = harness.lastJettyId();
     harness.pump();
-    EXPECT_EQ(harness.drainStats().modify_error_ok, 1U);
-
-    // The timeout is responsibility-unknown, never a delete permission.
-    harness.advance(1'000'000'001ULL);
+    harness.advance(5'000'000'001ULL);
     harness.tick();
-    EXPECT_EQ(harness.drainStats().drain_timeout, 1U);
-    EXPECT_EQ(harness.drainStats().drain_quarantined, 1U);
+    EXPECT_EQ(harness.drainStats().drain_timeout, 0U);
+    EXPECT_EQ(harness.drainStats().drain_quarantined, 0U);
+    EXPECT_EQ(harness.drainStats().drain_pending, 1U);
     EXPECT_EQ(harness.adapter().finishDrainCalls(), 0U);
-    EXPECT_EQ(harness.adapter().liveJettyCount(), 1U);
-
-    // The late marker now belongs to a tombstoned entity: counted as stale and
-    // consumed so it never reaches the unknown-token path.
     EXPECT_TRUE(
         harness.controller().onEntityEvent(DrainHarness::marker(jetty_id), 0));
-    EXPECT_EQ(harness.drainStats().marker_stale, 1U);
-    EXPECT_EQ(harness.drainStats().drain_delete_ready, 0U);
+    harness.pump();
+    EXPECT_EQ(harness.drainStats().drain_delete_ready, 1U);
+    EXPECT_EQ(harness.drainStats().marker_stale, 0U);
 }
 
 TEST(UbJettyDrainControllerTest, ResponsibilityNotConvergedBlocksDelete) {
@@ -729,7 +752,8 @@ TEST(UbJettyDrainControllerTest, AsyncChainStepsMatchSynchronousFence) {
 
 TEST(UbJettyDrainControllerTest,
      EntityEventQuarantineDoesNotDisableAsyncDrain) {
-    DrainHarness harness;
+    // Reserve room for three isolated generations plus a healthy replacement.
+    DrainHarness harness(true, true, 3);
     // Three entity-event quarantines are local anomalies, not proof that the
     // provider cannot drain: they must not trip the §9 capability brake.
     for (int i = 0; i < 3; ++i) {
@@ -821,42 +845,17 @@ TEST(UbJettyDrainControllerTest, UnknownDeleteQuarantinesWithBudget) {
 // Provider capability fail-closed (§9)
 // ---------------------------------------------------------------------------
 
-TEST(UbJettyDrainControllerTest, RepeatedDrainTimeoutsDisableAsyncDrain) {
+TEST(UbJettyDrainControllerTest, MissingMarkersNeverDisableHealthyAdmission) {
     DrainHarness harness;
-    // Three consecutive *provider* drain failures (a marker that never arrives)
-    // are the documented threshold; the controller then refuses new drains
-    // instead of retrying forever.
-    for (int i = 0; i < 3; ++i) {
-        ASSERT_TRUE(harness.retireFaulted().ok());
-        harness.pump();
+    ASSERT_TRUE(harness.retireFaulted().ok());
+    harness.pump();
+    for (int i = 0; i < 4; ++i) {
         harness.advance(1'000'000'001ULL);
         harness.tick();
-        EXPECT_EQ(harness.drainStats().drain_timeout,
-                  static_cast<uint64_t>(i + 1));
-        EXPECT_EQ(harness.drainStats().drain_quarantined,
-                  static_cast<uint64_t>(i + 1));
     }
-    EXPECT_FALSE(harness.drainStats().async_drain_supported);
-
-    // A further drain registration is refused with NotImplemented and
-    // counted, so the caller quarantines instead of scheduling into a dead
-    // chain.
-    DrainRequest rejected;
-    rejected.lane = harness.lastLane();
-    rejected.error_epoch = 1;
-    rejected.jfc_index = 0;
-    rejected.post_gate_closed = true;
-    EXPECT_TRUE(harness.controller().beginDrain(rejected).IsNotImplemented());
-    EXPECT_EQ(harness.drainStats().async_drain_disabled, 1U);
-
-    // Design §9.2: the runtime brake stops admitting new slices instead of
-    // relying on the quarantine budget to notice.
-    LeaseWithCredit blocked;
-    EXPECT_TRUE(
-        harness.pool()
-            .tryLease(DrainHarness::key(), AttemptKey{1, 99, 1}, blocked)
-            .IsTooManyRequests());
-    EXPECT_TRUE(harness.pool().stats().drain_admission_stopped);
+    EXPECT_TRUE(harness.drainStats().async_drain_supported);
+    EXPECT_EQ(harness.drainStats().drain_quarantined, 0U);
+    EXPECT_FALSE(harness.pool().stats().drain_admission_stopped);
 }
 
 TEST(UbJettyDrainControllerTest, DrainSchedulingFailureIsCounted) {
@@ -1002,8 +1001,9 @@ TEST(UbJettyDrainControllerTest,
     ASSERT_TRUE(harness.pool().tryLease(DrainHarness::key(),
                                         AttemptKey{1, 504, 1}, grant)
                     .ok());
-    ASSERT_TRUE(
-        harness.pool().beginAsyncRetire(grant.identity, "slice timeout").ok());
+    ASSERT_TRUE(harness.pool()
+                    .beginAsyncRetire(grant.identity, "slice timeout")
+                    .IsTooManyRequests());
     const auto stats = harness.pool().stats();
     EXPECT_EQ(stats.in_use_members, 0U);
     EXPECT_EQ(stats.quarantined_members, 1U);
@@ -1188,62 +1188,27 @@ TEST(UbJettyDrainControllerTest,
 // ---------------------------------------------------------------------------
 
 TEST(UbJettyDrainControllerTest,
-     ConsumedDeleteWithFullTombstoneTableKeepsBudgetRetryable) {
+     SharedTableExhaustionCannotStealReservedRetirementCapacity) {
     DrainHarness harness;
-    // One healthy member, leased and returned normally: it retires through
-    // drainIdle() without a tombstone entry (only fault retires record one).
-    LeaseWithCredit grant;
-    ASSERT_TRUE(harness.pool().tryLease(DrainHarness::key(),
-                                        AttemptKey{1, 700, 1}, grant)
-                    .ok());
-    ASSERT_TRUE(harness.pool().returnOnce(std::move(grant.lease), true).ok());
-    harness.pool().creditLedger()->release(grant.jfc_index,
-                                            grant.jfc_credit_token);
-    EXPECT_EQ(harness.pool().stats().idle_members, 1U);
-
-    // Fill the shared tombstone table to capacity so the erase-time
-    // re-insert of the idle member's entry fails.
-    for (size_t i = 0; i < harness.tombstones().capacity(); ++i) {
+    size_t inserted = 0;
+    for (;;) {
         JettyTombstone filler;
-        filler.context_incarnation = 1;
-        filler.kind = EntityKind::kJetty;
-        filler.native_id = static_cast<uint32_t>(9000 + i);
-        filler.generation = 100 + i;
-        filler.error_epoch = 1;
-        filler.responsibility = Responsibility::kUnknown;
-        filler.budget_hold = 0;
-        ASSERT_TRUE(harness.tombstones().insert(filler).ok());
+        filler.context_incarnation = 9;
+        filler.native_id = 9000 + inserted;
+        filler.generation = 100 + inserted;
+        if (!harness.tombstones().insert(filler).ok()) break;
+        ++inserted;
     }
+    ASSERT_GT(inserted, 0U);
     ASSERT_TRUE(harness.tombstones().full());
-
-    // Shutdown drain: the native delete succeeds (consumed), but the
-    // tombstone entry cannot be recorded/erased. The member must stay owned
-    // by the pool with its budget charged - not silently dropped.
-    //
-    // S1-R3: the barrier must also *report* that destruction is unproven
-    // instead of claiming a clean teardown, and it must keep the handle and
-    // the budget charge for the retry below.
-    harness.pool().beginStop();
-    EXPECT_FALSE(harness.pool().drainIdle().ok());
-    EXPECT_EQ(harness.pool().unprovenCount(), 1U);
-    auto stats = harness.pool().stats();
-    EXPECT_EQ(stats.quarantined_members, 1U);
-    EXPECT_EQ(stats.delete_consumed, 1U);
-    EXPECT_EQ(stats.tombstone_insert_failures, 1U);
+    ASSERT_TRUE(harness.pool().drainIdle().ok());
+    EXPECT_EQ(harness.pool().unprovenCount(), 0U);
+    EXPECT_EQ(harness.pool().stats().delete_consumed, 1U);
+    EXPECT_EQ(harness.pool().stats().tombstone_insert_failures, 0U);
     EXPECT_EQ(harness.adapter().liveJettyCount(), 0U);
-    auto snapshot = harness.budget().snapshot(DrainHarness::kDeviceKey);
-    EXPECT_EQ(snapshot.total_jetties, 1U);
-
-    // Free one table slot and retry: the pure bookkeeping pass proves the
-    // destruction again (the handle is already gone), erases the entry and
-    // finally releases the budget.
-    ASSERT_TRUE(harness.tombstones().erase(
-        ResourceIdentity{1, EntityKind::kJetty, 9000, 100}));
-    ASSERT_TRUE(harness.pool().drainQuarantined().ok());
-    stats = harness.pool().stats();
-    EXPECT_EQ(stats.quarantined_members, 0U);
-    snapshot = harness.budget().snapshot(DrainHarness::kDeviceKey);
-    EXPECT_EQ(snapshot.total_jetties, 0U);
+    EXPECT_EQ(harness.budget().snapshot(DrainHarness::kDeviceKey).total_jetties,
+              0U);
+    EXPECT_EQ(harness.tombstones().size(), inserted);
 }
 
 }  // namespace

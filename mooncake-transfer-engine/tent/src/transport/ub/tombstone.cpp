@@ -10,6 +10,30 @@ namespace mooncake::tent::ub {
 TombstoneTable::TombstoneTable(size_t capacity)
     : capacity_(capacity == 0 ? 1 : capacity) {}
 
+TombstoneCapacityReservation::~TombstoneCapacityReservation() {
+    if (auto owner = owner_.lock()) owner->releaseCapacity(slots_);
+}
+
+std::shared_ptr<TombstoneCapacityReservation> TombstoneTable::reserveCapacity(
+    size_t slots) {
+    auto owner = weak_from_this();
+    if (owner.expired()) return {};
+    auto reservation = std::make_shared<TombstoneCapacityReservation>();
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (slots > SIZE_MAX - capacity_) return {};
+    reservation->owner_ = owner;
+    reservation->slots_ = slots;
+    capacity_ += slots;
+    reserved_free_ += slots;
+    return reservation;
+}
+
+void TombstoneTable::releaseCapacity(size_t slots) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    capacity_ -= slots;
+    reserved_free_ -= slots;
+}
+
 Status TombstoneTable::insert(const JettyTombstone& stone) {
     if (stone.context_incarnation == 0) {
         // INV-ID-1: an entry without a global identity cannot be told apart
@@ -28,7 +52,14 @@ Status TombstoneTable::insert(const JettyTombstone& stone) {
         // Idempotent re-insert (a retried retirement of the same generation).
         return Status::OK();
     }
-    if (by_identity_.size() >= capacity_) {
+    const auto& capacity = stone.capacity_reservation;
+    if (capacity && capacity->owner_.lock().get() != this) {
+        return Status::InvalidArgument(
+            "tombstone reservation belongs to another table");
+    }
+    if (by_identity_.size() >= capacity_ ||
+        (capacity ? capacity->used_ >= capacity->slots_
+                  : by_identity_.size() + reserved_free_ >= capacity_)) {
         ++rejected_;
         return Status::TooManyRequests(
             "UB tombstone table is full; backpressure the caller instead of "
@@ -36,6 +67,10 @@ Status TombstoneTable::insert(const JettyTombstone& stone) {
     }
     const ResourceEntity entity = ResourceEntity::of(identity);
     by_identity_.emplace(identity, stone);
+    if (capacity) {
+        ++capacity->used_;
+        --reserved_free_;
+    }
     auto newest = newest_by_entity_.find(entity);
     if (newest == newest_by_entity_.end()) {
         newest_by_entity_.emplace(entity, stone.generation);
@@ -77,9 +112,16 @@ std::optional<JettyTombstone> TombstoneTable::lookup(EntityKind kind,
 }
 
 bool TombstoneTable::erase(const ResourceIdentity& identity) {
+    // Release the last reservation reference only after unlocking the table.
+    std::shared_ptr<TombstoneCapacityReservation> capacity;
     std::lock_guard<std::mutex> lock(mutex_);
     auto stone = by_identity_.find(identity);
     if (stone == by_identity_.end()) return false;
+    capacity = stone->second.capacity_reservation;
+    if (capacity) {
+        --capacity->used_;
+        ++reserved_free_;
+    }
     by_identity_.erase(stone);
     ++erased_;
     const ResourceEntity entity = ResourceEntity::of(identity);
@@ -116,11 +158,14 @@ size_t TombstoneTable::size() const {
     return by_identity_.size();
 }
 
-size_t TombstoneTable::capacity() const { return capacity_; }
+size_t TombstoneTable::capacity() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return capacity_;
+}
 
 bool TombstoneTable::full() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return by_identity_.size() >= capacity_;
+    return by_identity_.size() + reserved_free_ >= capacity_;
 }
 
 uint64_t TombstoneTable::rejectedInserts() const {

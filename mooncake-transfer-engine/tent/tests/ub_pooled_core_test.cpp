@@ -17,6 +17,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <condition_variable>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -378,7 +380,8 @@ struct PoolHarness {
     Status init(size_t desired, size_t max_creating, uint64_t budget_jetties,
                 uint64_t reserve, size_t jfc_count, uint64_t jfc_capacity,
                 std::shared_ptr<TombstoneTable> tombstones = nullptr,
-                bool background_refill = false, bool prefill = true) {
+                bool background_refill = false, bool prefill = true,
+                size_t extra = std::numeric_limits<size_t>::max()) {
         CHECK_STATUS(budget->configure("dev0", 0, budget_jetties, reserve));
         for (size_t index = 0; index < jfc_count; ++index) {
             CHECK_STATUS(credits->install(index, jfc_capacity));
@@ -389,6 +392,7 @@ struct PoolHarness {
         }
         SendJettyPoolOptions options;
         options.desired_serving = desired;
+        options.refill_extra_size = extra;
         options.max_creating = max_creating;
         options.tombstones = std::move(tombstones);
         options.background_refill = background_refill;
@@ -815,6 +819,125 @@ TEST(UbSendJettyPoolTest, CreateFailureDefersAndReleasesBudget) {
     EXPECT_TRUE(grant.lease.valid());
 }
 
+TEST(UbSendJettyPoolTest, BlockedCreationDoesNotBlockAnotherPoolsUnregister) {
+    PoolHarness other;
+    ASSERT_TRUE(other.init(1, 1, 8, 0, 1, 16, nullptr, true, false).ok());
+    ASSERT_TRUE(other.pool->initialize(makePoolKey()).ok());
+    const auto ready =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!other.pool->idleCount(makePoolKey()) &&
+           std::chrono::steady_clock::now() < ready)
+        std::this_thread::yield();
+    ASSERT_EQ(other.pool->idleCount(makePoolKey()), 1U);
+    PoolHarness first;
+    ASSERT_TRUE(first.init(1, 1, 8, 0, 1, 16, nullptr, false, false).ok());
+    SendJettyPoolOptions options;
+    options.desired_serving = 1;
+    options.background_refill = true;
+    options.stop_timeout_ms = 20;
+    auto pool = std::make_shared<SendJettyPool>(first.adapter, first.context,
+                                                first.jfcs, first.budget,
+                                                "dev0", first.credits, options);
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool entered = false, release = false;
+    first.adapter->setCreateJettyHook([&] {
+        std::unique_lock<std::mutex> lock(mutex);
+        entered = true;
+        cv.notify_all();
+        cv.wait(lock, [&] { return release; });
+    });
+    ASSERT_TRUE(pool->initialize(makePoolKey()).ok());
+    bool observed;
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        observed =
+            cv.wait_for(lock, std::chrono::seconds(2), [&] { return entered; });
+    }
+    EXPECT_TRUE(observed);
+    pool->beginStop();
+    EXPECT_TRUE(pool->drainIdle().IsTooManyRequests());
+    const auto start = std::chrono::steady_clock::now();
+    other.pool->beginStop();
+    EXPECT_LT(std::chrono::steady_clock::now() - start,
+              std::chrono::milliseconds(100));
+    EXPECT_TRUE(other.pool->drainIdle().ok());
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        release = true;
+    }
+    cv.notify_all();
+    Status stopped;
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    do {
+        stopped = pool->drainIdle();
+    } while (!stopped.ok() && std::chrono::steady_clock::now() < deadline);
+    EXPECT_TRUE(stopped.ok());
+    EXPECT_EQ(pool->servingCount(makePoolKey()), 0U);
+    EXPECT_EQ(first.budget->snapshot("dev0").total_jetties, 0U);
+    first.adapter->setCreateJettyHook({});
+}
+
+TEST(UbSendJettyPoolTest, InstallationRollbackWorksBeforeControllerAttachment) {
+    PoolHarness harness;
+    ASSERT_TRUE(harness.init(1, 1, 8, 0, 1, 16, nullptr, false, false).ok());
+    SendJettyPoolOptions options;
+    options.desired_serving = options.initial_size = 1;
+    options.async_drain = options.background_delete = true;
+    auto pool = std::make_shared<SendJettyPool>(
+        harness.adapter, harness.context, harness.jfcs, harness.budget, "dev0",
+        harness.credits, options);
+    ASSERT_TRUE(pool->initialize(makePoolKey()).ok());
+    ASSERT_FALSE(pool->drainController());
+    ASSERT_TRUE(pool->drainIdle().ok());
+    EXPECT_EQ(harness.adapter->deleted(), 1);
+    EXPECT_EQ(harness.budget->snapshot("dev0").total_jetties, 0U);
+}
+
+TEST(UbSendJettyPoolTest, InitializePropagatesPrefillFailure) {
+    PoolHarness harness;
+    ASSERT_TRUE(harness.init(2, 1, 8, 0, 1, 16, nullptr, false, false).ok());
+    SendJettyPoolOptions options;
+    options.desired_serving = options.initial_size = 2;
+    options.background_refill = true;
+    auto pool = std::make_shared<SendJettyPool>(
+        harness.adapter, harness.context, harness.jfcs, harness.budget, "dev0",
+        harness.credits, options);
+    harness.adapter->failNextCreates(1);
+    EXPECT_FALSE(pool->initialize(makePoolKey()).ok());
+    EXPECT_EQ(pool->servingCount(makePoolKey()), 0U);
+    EXPECT_EQ(harness.budget->snapshot("dev0").total_jetties, 0U);
+}
+
+TEST(UbSendJettyPoolTest, ZeroExtraBlocksReplacementUntilDestruction) {
+    PoolHarness harness;
+    ASSERT_TRUE(harness.init(1, 1, 8, 0, 1, 16, nullptr, false, true, 0).ok());
+    LeaseWithCredit grant;
+    ASSERT_TRUE(
+        harness.pool->tryLease(makePoolKey(), makeAttemptKey(1, 1, 1), grant)
+            .ok());
+    harness.adapter->failNextQuiesces(1);
+    ASSERT_TRUE(
+        harness.pool->retireFaulted(std::move(grant.lease), "fault").ok());
+    EXPECT_FALSE(harness.pool->prefill(makePoolKey(), 1).ok());
+    EXPECT_EQ(harness.adapter->created(), 1);
+    ASSERT_TRUE(harness.pool->drainQuarantined().ok());
+    ASSERT_TRUE(harness.pool->prefill(makePoolKey(), 1).ok());
+    EXPECT_EQ(harness.adapter->created(), 2);
+    harness.credits->release(grant.jfc_index, grant.jfc_credit_token);
+}
+
+TEST(UbSendJettyPoolTest, LegacyConfigValuesRemainValidOutsidePooledRm) {
+    Config config;
+    config.set("transports/ub/probe/failure_threshold", 4);
+    config.set("transports/ub/jetty_pool/async_drain", false);
+    UbParams params;
+    ASSERT_TRUE(UbParams::FromConfig(config, params).ok());
+    EXPECT_EQ(params.probe.failure_threshold, 4U);
+    EXPECT_FALSE(params.jetty_pool.async_drain);
+}
+
 TEST(UbSendJettyPoolTest, PrefillCreatesExactlyTheRequestedTarget) {
     PoolHarness harness;
     ASSERT_TRUE(harness.init(4, 1, 8, 0, 2, 16).ok());
@@ -863,6 +986,13 @@ TEST(UbSendJettyPoolTest, SharedCoordinatorUsesOneThreadAndRefillsEachPool) {
     EXPECT_EQ(JettyRefillCoordinator::instance().threadCount(), 1U);
     second.pool->beginStop();
     EXPECT_EQ(JettyRefillCoordinator::instance().registrationCount(), 0U);
+    ASSERT_TRUE(first.pool->drainIdle().ok());
+    ASSERT_TRUE(second.pool->drainIdle().ok());
+    const auto stopped =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (JettyRefillCoordinator::instance().threadCount() != 0 &&
+           std::chrono::steady_clock::now() < stopped)
+        std::this_thread::yield();
     EXPECT_EQ(JettyRefillCoordinator::instance().threadCount(), 0U);
 }
 
@@ -1571,28 +1701,42 @@ TEST(UbSendJettyPoolTest, EmptyJfcVectorNeverDividesByZero) {
 // quarantine. Before the fix the cached flag was only reported in stats while
 // tryLease() kept admitting, so the next unproven owner could never release
 // its budget once eraseTombstone started failing.
-TEST(UbSendJettyPoolTest, FullTombstoneTableBlocksAdmission) {
+TEST(UbSendJettyPoolTest, KeyReservationIsIndependentAndReleasedAfterStop) {
+    auto table = std::make_shared<TombstoneTable>(1);
+    JettyTombstone foreign;
+    foreign.context_incarnation = 9;
+    foreign.native_id = 42;
+    foreign.generation = 1;
+    ASSERT_TRUE(table->insert(foreign).ok());
     PoolHarness harness;
-    // Capacity 1 gets filled by one unproven owner; the table is shared across
-    // pools, so the admission gate must read it live rather than trust a
-    // cached flag that only this pool would have refreshed.
-    auto tombstones = std::make_shared<TombstoneTable>(1);
+    ASSERT_TRUE(harness.init(1, 1, 8, 0, 1, 16, table).ok());
+    EXPECT_EQ(table->capacity(), 3U);
+    LeaseWithCredit grant;
+    ASSERT_TRUE(
+        harness.pool->tryLease(makePoolKey(), makeAttemptKey(1, 1, 1), grant)
+            .ok());
+    ASSERT_TRUE(harness.pool->returnOnce(std::move(grant.lease), true).ok());
+    harness.credits->release(grant.jfc_index, grant.jfc_credit_token);
+    ASSERT_TRUE(harness.pool->drainIdle().ok());
+    EXPECT_EQ(table->capacity(), 1U);
+    EXPECT_EQ(table->size(), 1U);
+}
+
+TEST(UbSendJettyPoolTest, CapacityReservationLivesUntilItsLastTombstone) {
+    auto table = std::make_shared<TombstoneTable>(1);
+    auto reservation = table->reserveCapacity(2);
+    ASSERT_TRUE(reservation);
     JettyTombstone stone;
     stone.context_incarnation = 1;
-    stone.kind = EntityKind::kJetty;
-    stone.native_id = 42;
+    stone.native_id = 4;
     stone.generation = 1;
-    ASSERT_TRUE(tombstones->insert(stone).ok());
-    ASSERT_TRUE(tombstones->full());
-    ASSERT_TRUE(harness.init(1, 1, 8, 0, 1, 16, tombstones, false, false).ok());
-
-    LeaseWithCredit grant;
-    const Status status =
-        harness.pool->tryLease(makePoolKey(), makeAttemptKey(1, 1, 1), grant);
-    EXPECT_TRUE(status.IsTooManyRequests()) << status.ToString();
-    EXPECT_EQ(harness.adapter->created(), 0);
-    const auto stats = harness.pool->stats();
-    EXPECT_EQ(stats.backpressure_rejections, 1U);
+    stone.capacity_reservation = reservation;
+    ASSERT_TRUE(table->insert(stone).ok());
+    stone.capacity_reservation.reset();
+    reservation.reset();
+    EXPECT_EQ(table->capacity(), 3U);
+    ASSERT_TRUE(table->erase(ResourceIdentity{1, EntityKind::kJetty, 4, 1}));
+    EXPECT_EQ(table->capacity(), 1U);
 }
 
 // ---------------------------------------------------------------------------

@@ -37,9 +37,6 @@ JettyDrainController::JettyDrainController(std::shared_ptr<UrmaAdapter> adapter,
       executor_(executor),
       callbacks_(std::move(callbacks)),
       options_(std::move(options)),
-      timeout_ns_(static_cast<uint64_t>(
-                      std::max<uint32_t>(1, options_.retire_timeout_ms)) *
-                  1'000'000ULL),
       tick_interval_ns_(static_cast<uint64_t>(
                             std::max<uint32_t>(1, options_.tick_interval_ms)) *
                         1'000'000ULL) {}
@@ -58,7 +55,7 @@ bool JettyDrainController::running() const {
 
 bool JettyDrainController::asyncDrainSupported() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return async_drain_supported_;
+    return true;
 }
 
 Status JettyDrainController::beginDrain(const DrainRequest& request) {
@@ -86,12 +83,6 @@ Status JettyDrainController::beginDrain(const DrainRequest& request) {
             return Status::TooManyRequests(
                 "UB Jetty drain controller is draining synchronously");
         }
-        if (!async_drain_supported_) {
-            ++stats_.async_drain_disabled;
-            return Status::NotImplemented(
-                "UB provider proved unable to drain Jetties; quarantine "
-                "instead");
-        }
         auto existing = entries_.find(key);
         if (existing != entries_.end()) {
             if (existing->second->lane == request.lane) {
@@ -112,7 +103,6 @@ Status JettyDrainController::beginDrain(const DrainRequest& request) {
         entry->jfc_index = request.jfc_index;
         entry->post_gate_closed = request.post_gate_closed;
         entry->started_ns = nowNs();
-        entry->deadline_ns = entry->started_ns + timeout_ns_;
         entry->state = DrainState::kQuiescing;
         entries_.emplace(key, entry);
         ++stats_.drain_begin;
@@ -282,11 +272,6 @@ bool JettyDrainController::advanceOne(const std::shared_ptr<DrainEntry>& entry,
             step = Step::kQuarantine;
         } else if (!entry->post_gate_closed) {
             reason = "post gate was not closed before the drain";
-            entry->quarantine_reason = reason;
-            step = Step::kQuarantine;
-        } else if (now_ns >= entry->deadline_ns) {
-            timed_out = true;
-            reason = "drain deadline exceeded (retire_timeout_ms)";
             entry->quarantine_reason = reason;
             step = Step::kQuarantine;
         } else if (!entry->modify_done) {
@@ -516,7 +501,6 @@ void JettyDrainController::markDeleteReady(
         lane = entry->lane;
         error_epoch = entry->error_epoch;
         ++stats_.drain_delete_ready;
-        noteDrainSuccessLocked();
         const uint64_t key = drainKey(entry->jfc_index, entry->lane.jetty_id);
         auto it = entries_.find(key);
         if (it != entries_.end() && it->second.get() == entry.get()) {
@@ -546,7 +530,8 @@ void JettyDrainController::quarantineEntry(
         // (entity event on the Jetty, lost handle, responsibility not
         // converged, rejected scheduling) are quarantined for safety but must
         // never disable the chain for the whole process.
-        if (timed_out || entry->provider_failure) noteDrainFailureLocked();
+        // Explicit member failures remain local; missing evidence keeps
+        // waiting.
         const uint64_t key = drainKey(entry->jfc_index, entry->lane.jetty_id);
         auto it = entries_.find(key);
         if (it != entries_.end() && it->second.get() == entry.get()) {
@@ -670,7 +655,7 @@ DrainStats JettyDrainController::stats() const {
     std::lock_guard<std::mutex> lock(mutex_);
     DrainStats snapshot = stats_;
     snapshot.drain_pending = entries_.size();
-    snapshot.async_drain_supported = async_drain_supported_;
+    snapshot.async_drain_supported = true;
     return snapshot;
 }
 
@@ -719,27 +704,6 @@ void JettyDrainController::armTickIfNeeded() {
         if (stop_ || stopping_ || !hasPendingLocked()) return;
     }
     (void)requestPump(/*immediate=*/false);
-}
-
-void JettyDrainController::noteDrainFailureLocked() {
-    ++consecutive_failures_;
-    const uint32_t threshold =
-        std::max<uint32_t>(1, options_.quarantine_threshold);
-    if (async_drain_supported_ && consecutive_failures_ >= threshold) {
-        // Design §9: the provider proved unable to drain. New faults are
-        // quarantined instead of retried forever; this is a process-level
-        // one-way decision, never a silent fallback to the sync fence.
-        async_drain_supported_ = false;
-        stats_.async_drain_supported = false;
-        LOG(WARNING) << "UB asynchronous Jetty drain is disabled after "
-                     << consecutive_failures_
-                     << " consecutive failed drains; new faults will be "
-                        "quarantined";
-    }
-}
-
-void JettyDrainController::noteDrainSuccessLocked() {
-    consecutive_failures_ = 0;
 }
 
 }  // namespace mooncake::tent::ub

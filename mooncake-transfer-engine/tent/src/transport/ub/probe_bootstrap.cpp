@@ -3,6 +3,7 @@
 
 #include "tent/transport/ub/probe_bootstrap.h"
 
+#include <limits>
 #include <optional>
 #include <unordered_set>
 
@@ -23,7 +24,19 @@ uint64_t readUnsigned(const json& value, const char* key, uint64_t fallback) {
     if (!it->is_number_unsigned() && !it->is_number_integer()) {
         throw std::runtime_error(std::string(key) + " must be an integer");
     }
+    if (it->is_number_integer() && !it->is_number_unsigned() &&
+        it->get<int64_t>() < 0) {
+        throw std::runtime_error(std::string(key) + " must be nonnegative");
+    }
     return it->get<uint64_t>();
+}
+
+uint32_t readUint32(const json& value, const char* key, uint32_t fallback) {
+    const uint64_t result = readUnsigned(value, key, fallback);
+    if (result > std::numeric_limits<uint32_t>::max()) {
+        throw std::runtime_error(std::string(key) + " exceeds uint32 range");
+    }
+    return static_cast<uint32_t>(result);
 }
 
 bool readBool(const json& value, const char* key, bool fallback) {
@@ -64,15 +77,15 @@ void decodeArea(const json& area, ProbeBootstrapPort& port) {
         throw std::runtime_error("area.descriptor must be an object");
     }
     port.area_descriptor.schema_version =
-        static_cast<uint32_t>(readUnsigned(*descriptor, "schema_version", 0));
+        readUint32(*descriptor, "schema_version", 0);
     port.area_descriptor.urma_api_version =
-        static_cast<uint32_t>(readUnsigned(*descriptor, "urma_api_version", 0));
+        readUint32(*descriptor, "urma_api_version", 0);
     port.area_descriptor.urma_abi_size =
-        static_cast<uint32_t>(readUnsigned(*descriptor, "urma_abi_size", 0));
+        readUint32(*descriptor, "urma_abi_size", 0);
     port.area_descriptor.hex = readString(*descriptor, "hex");
     port.area_length = readUnsigned(area, "length", 0);
     port.area_epoch = readUnsigned(area, "epoch", 0);
-    port.area_token = static_cast<uint32_t>(readUnsigned(area, "token", 0));
+    port.area_token = readUint32(area, "token", 0);
 }
 
 json encodePort(const ProbeBootstrapPort& port) {
@@ -101,9 +114,9 @@ void decodePort(const json& value, ProbeBootstrapPort& port) {
         throw std::runtime_error("port.jetty must be an object");
     }
     port.jetty.eid = readString(*jetty, "eid");
-    port.jetty.uasid = static_cast<uint32_t>(readUnsigned(*jetty, "uasid", 0));
-    port.jetty.id = static_cast<uint32_t>(readUnsigned(*jetty, "id", 0));
-    port.jetty.token = static_cast<uint32_t>(readUnsigned(*jetty, "token", 0));
+    port.jetty.uasid = readUint32(*jetty, "uasid", 0);
+    port.jetty.id = readUint32(*jetty, "id", 0);
+    port.jetty.token = readUint32(*jetty, "token", 0);
     const auto area = value.find("area");
     if (area == value.end()) throw std::runtime_error("port.area is missing");
     decodeArea(*area, port);
@@ -295,8 +308,7 @@ Status decodeProbeBootstrapRequest(std::string_view input,
         const auto value = json::parse(input.begin(), input.end());
         if (!value.is_object()) return invalid("request must be an object");
         ProbeBootstrapRequest request;
-        request.schema_version =
-            static_cast<uint32_t>(readUnsigned(value, "schema_version", 0));
+        request.schema_version = readUint32(value, "schema_version", 0);
         request.requester_segment = readString(value, "requester_segment");
         request.requester_node_incarnation =
             readUnsigned(value, "requester_node_incarnation", 0);
@@ -366,8 +378,7 @@ Status decodeProbeBootstrapResponse(std::string_view input,
         const auto value = json::parse(input.begin(), input.end());
         if (!value.is_object()) return invalid("response must be an object");
         ProbeBootstrapResponse response;
-        response.schema_version =
-            static_cast<uint32_t>(readUnsigned(value, "schema_version", 0));
+        response.schema_version = readUint32(value, "schema_version", 0);
         response.reply_msg = readString(value, "reply_msg");
         response.responder_segment = readString(value, "responder_segment");
         response.node_incarnation = readUnsigned(value, "node_incarnation", 0);

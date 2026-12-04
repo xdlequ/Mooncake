@@ -1018,6 +1018,8 @@ struct UbTransport::Impl {
                     params.send_pool.background_refill;
                 pool_options.background_delete =
                     params.send_pool.background_delete;
+                pool_options.refill_extra_size =
+                    params.jetty_pool.business_refill_extra_size;
                 pool_options.refill_interval_ms =
                     params.jetty_pool.refill_interval_ms;
                 pool_options.retire_timeout_ms =

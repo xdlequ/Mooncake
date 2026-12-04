@@ -131,12 +131,14 @@ StandaloneProbeResourceProvider::~StandaloneProbeResourceProvider() {
 
 Status StandaloneProbeResourceProvider::discover() {
     std::lock_guard<std::mutex> lock(mutex_);
+    SnapshotUpdate snapshot_update{this};
     return discoverLocked();
 }
 
 Status StandaloneProbeResourceProvider::bindPorts(
     const std::vector<ProbePortSpec>& specs) {
     std::lock_guard<std::mutex> lock(mutex_);
+    SnapshotUpdate snapshot_update{this};
     if (shut_down_ || !accepting_) {
         return Status::InvalidArgument(
             "standalone probe provider is shut down");
@@ -213,6 +215,7 @@ Status StandaloneProbeResourceProvider::ensureBoundContextsLocked() {
 void StandaloneProbeResourceProvider::setPublicationChangedCallback(
     std::function<void(uint64_t)> callback) {
     std::lock_guard<std::mutex> lock(mutex_);
+    SnapshotUpdate snapshot_update{this};
     publication_changed_ = std::move(callback);
 }
 
@@ -220,6 +223,7 @@ void StandaloneProbeResourceProvider::setNodeIdentity(std::string segment,
                                                       uint64_t node_incarnation,
                                                       uint64_t topology_epoch) {
     std::lock_guard<std::mutex> lock(mutex_);
+    SnapshotUpdate snapshot_update{this};
     publication_segment_ = std::move(segment);
     if (node_incarnation != 0) {
         publication_node_incarnation_ = node_incarnation;
@@ -227,8 +231,8 @@ void StandaloneProbeResourceProvider::setNodeIdentity(std::string segment,
     if (topology_epoch != 0) publication_topology_epoch_ = topology_epoch;
 }
 
-ProbeLocalPublication StandaloneProbeResourceProvider::publication() const {
-    std::lock_guard<std::mutex> lock(mutex_);
+ProbeLocalPublication StandaloneProbeResourceProvider::publicationLocked()
+    const {
     ProbeLocalPublication result;
     result.segment = publication_segment_;
     result.node_incarnation = publication_node_incarnation_;
@@ -256,7 +260,7 @@ ProbeLocalPublication StandaloneProbeResourceProvider::publication() const {
         published.area_epoch = port.area_epoch;
         published.area_token = kProbeAreaToken;
         published.node_gate_ok = !shut_down_ && accepting_;
-        published.port_gate_ok = true;
+        published.port_gate_ok = !port.lane_drained;
         const auto& device = port.config.context->deviceInfo();
         const uint16_t modes = device.capabilities.transport_modes;
         published.profile_gate_ok =
@@ -265,6 +269,44 @@ ProbeLocalPublication StandaloneProbeResourceProvider::publication() const {
         result.ports.push_back(std::move(published));
     }
     return result;
+}
+
+std::vector<StandaloneProbeResourceProvider::PortView>
+StandaloneProbeResourceProvider::portViewsLocked() const {
+    std::vector<PortView> views;
+    views.reserve(ports_.size());
+    for (const auto& port : ports_) {
+        if (port.lifecycle != PortLifecycle::kActive || !port.probe_jetty)
+            continue;
+        views.push_back(PortView{
+            port.config.local_nic, port.config.generation,
+            port.probe_jetty->id(),
+            reinterpret_cast<uint64_t>(port.source_memory), 1,
+            port.source_generation, port.owns_jfc, port.probe_jetty->uasid(),
+            port.config.context ? port.config.context->deviceInfo().eid
+                                : std::string(),
+            port.topology_name, port.native_device_name});
+    }
+    return views;
+}
+void StandaloneProbeResourceProvider::publishSnapshotLocked() const noexcept {
+    try {
+        auto publication = publicationLocked();
+        auto views = portViewsLocked();
+        std::lock_guard<std::mutex> lock(snapshot_mutex_);
+        cached_publication_ = std::move(publication);
+        cached_port_views_ = std::move(views);
+    } catch (...) {
+        // Allocation failure must not leave a stale healthy publication.
+        std::lock_guard<std::mutex> lock(snapshot_mutex_);
+        cached_publication_ = {};
+        cached_port_views_.clear();
+    }
+}
+
+ProbeLocalPublication StandaloneProbeResourceProvider::publication() const {
+    std::lock_guard<std::mutex> lock(snapshot_mutex_);
+    return cached_publication_;
 }
 
 uint64_t StandaloneProbeResourceProvider::publicationEpoch() const {
@@ -432,6 +474,7 @@ StandaloneProbeResourceProvider::contexts() const {
 void StandaloneProbeResourceProvider::setRemoteDirectory(
     ProbePeerDirectory* directory) {
     std::lock_guard<std::mutex> lock(mutex_);
+    SnapshotUpdate snapshot_update{this};
     directory_ = directory;
 }
 
@@ -637,16 +680,7 @@ Status StandaloneProbeResourceProvider::destroyPortLocked(PortState& port) {
     // reach is still registered, so a failure here must not orphan the port;
     // the handle simply stays for the next shutdown() retry (INV-1).
     // deleteJetty() takes a mutable reference, so erase-remove is not used.
-    std::vector<JettyPtr> still_retained;
-    for (auto& jetty : port.retained_jetties) {
-        if (!jetty) continue;
-        if (retireProbeJetty(adapter_, jetty, kProbeRetireTimeoutMs).ok() &&
-            adapter_->deleteJetty(jetty).ok()) {
-            continue;
-        }
-        still_retained.push_back(std::move(jetty));
-    }
-    port.retained_jetties = std::move(still_retained);
+    retryRetainedLocked();
     if (!port.retained_jetties.empty()) {
         return orphanLocked(port, "retainedJettys",
                             Status::TooManyRequests(
@@ -735,6 +769,7 @@ void StandaloneProbeResourceProvider::reArmPortLocked(PortState& port) {
     port.jfc_destroyed = false;
     port.source_seg_unregistered = false;
     port.area_seg_unregistered = false;
+    port.lane_drained = false;
     port.orphan_since_ns = 0;
 }
 
@@ -793,7 +828,7 @@ ProbePortSupply StandaloneProbeResourceProvider::makePortSupplyLocked(
     ProbePortSupply supply;
     supply.local_nic = port.config.local_nic;
     supply.context = port.config.context;
-    supply.probe_jetty = port.probe_jetty;
+    supply.probe_jetty = port.lane_drained ? nullptr : port.probe_jetty;
     supply.jetty_generation = port.config.generation;
     supply.previous_generation = port.previous_generation;
     supply.previous_drained = port.previous_drained;
@@ -882,6 +917,7 @@ Status StandaloneProbeResourceProvider::prepareLocal() {
         if (!status.ok()) return status;
     }
     std::lock_guard<std::mutex> lock(mutex_);
+    SnapshotUpdate snapshot_update{this};
     if (shut_down_ || !accepting_) {
         return Status::InvalidArgument(
             "standalone probe provider is shut down");
@@ -946,6 +982,7 @@ Status StandaloneProbeResourceProvider::snapshot(ProbeGraph& graph) {
         if (!status.ok()) return status;
     }
     std::lock_guard<std::mutex> lock(mutex_);
+    SnapshotUpdate snapshot_update{this};
     if (shut_down_ || !accepting_) {
         return Status::InvalidArgument(
             "standalone probe provider is shut down");
@@ -994,6 +1031,7 @@ Status StandaloneProbeResourceProvider::snapshot(ProbeGraph& graph) {
 
 Status StandaloneProbeResourceProvider::refreshPeerEdges() {
     std::lock_guard<std::mutex> lock(mutex_);
+    SnapshotUpdate snapshot_update{this};
     if (shut_down_ || !accepting_) return Status::OK();
     if (!initialized_ || graph_epoch_ == 0) {
         return Status::InvalidArgument("probe graph is not initialized");
@@ -1168,17 +1206,62 @@ void StandaloneProbeResourceProvider::retireProbeLane(const LaneKey& lane,
     rebuild_cv_.notify_one();
 }
 
+void StandaloneProbeResourceProvider::retryRetainedLocked() {
+    for (auto& port : ports_) {
+        for (auto it = port.retained_jetties.begin();
+             it != port.retained_jetties.end();) {
+            if (!it->retryable) {
+                ++it;
+                continue;
+            }
+            if (!it->reset_done) {
+                const Status reset = retireProbeJetty(adapter_, it->jetty,
+                                                      kProbeRetireTimeoutMs);
+                if (!reset.ok()) {
+                    ++it;
+                    continue;
+                }
+                it->reset_done = true;
+            }
+            const auto outcome = adapter_->deleteJettyWithOutcome(it->jetty);
+            if (outcome.kind == DeleteOutcome::Kind::kConsumed) {
+                it->proof->destroyed = true;
+                it = port.retained_jetties.erase(it);
+            } else {
+                it->retryable = outcome.kind == DeleteOutcome::Kind::kRetained;
+                ++it;
+            }
+        }
+    }
+    releaseProvenRetiredPagesLocked();
+}
+
 void StandaloneProbeResourceProvider::maintenanceLoop() {
     for (;;) {
         RetireRequest request;
         {
             std::unique_lock<std::mutex> lock(rebuild_mutex_);
-            rebuild_cv_.wait(lock, [this] {
-                return rebuild_stopping_ || !rebuild_queue_.empty();
-            });
+            const bool ready = rebuild_cv_.wait_for(
+                lock, std::chrono::milliseconds(50), [this] {
+                    return rebuild_stopping_ || !rebuild_queue_.empty();
+                });
             if (rebuild_stopping_ && rebuild_queue_.empty()) break;
-            request = std::move(rebuild_queue_.front());
-            rebuild_queue_.pop_front();
+            if (!ready && rebuild_queue_.empty()) {
+                lock.unlock();
+                std::lock_guard<std::mutex> state(mutex_);
+                if (!shut_down_) retryRetainedLocked();
+                continue;
+            }
+            const auto now = steadyNowNs();
+            auto due = std::find_if(
+                rebuild_queue_.begin(), rebuild_queue_.end(),
+                [now](const auto& item) { return item.retry_at_ns <= now; });
+            if (due == rebuild_queue_.end()) {
+                rebuild_cv_.wait_for(lock, std::chrono::milliseconds(50));
+                continue;
+            }
+            request = std::move(*due);
+            rebuild_queue_.erase(due);
             rebuild_active_ = true;
         }
         processRetire(request);
@@ -1198,6 +1281,7 @@ void StandaloneProbeResourceProvider::processRetire(
     std::function<void(uint64_t)> publication_changed;
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        SnapshotUpdate snapshot_update{this};
         if (!initialized_ || shut_down_) return;
 
         auto port = std::find_if(
@@ -1239,9 +1323,10 @@ void StandaloneProbeResourceProvider::processRetire(
         if (!port->owns_jfc && port->config.shared_jfc) {
             port->config.shared_jfc->deferCompletions(completions);
         }
+        // Failure also publishes the closed lane with a new epoch.
+        publication_epoch = publication_epoch_;
+        publication_changed = publication_changed_;
         if (rebuild_status.ok()) {
-            publication_epoch = publication_epoch_;
-            publication_changed = publication_changed_;
             LOG(INFO) << "UB standalone probe provider: rebuilt probe lane "
                       << request.path.path.local_nic << "/"
                       << request.path.path.segment_id << "/"
@@ -1259,6 +1344,7 @@ void StandaloneProbeResourceProvider::processRetire(
     ProbeCompletionSink sink;
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        SnapshotUpdate snapshot_update{this};
         sink = completion_sink_;
     }
     if (sink) {
@@ -1270,6 +1356,15 @@ void StandaloneProbeResourceProvider::processRetire(
                        "dispatch failed token="
                     << completion.token << " status=" << dispatched.ToString();
             }
+        }
+    }
+    if (rebuild_status.IsTooManyRequests()) {
+        std::lock_guard<std::mutex> lock(rebuild_mutex_);
+        if (!rebuild_stopping_ && rebuild_queue_.size() < 64) {
+            auto retry = request;
+            retry.retry_at_ns = steadyNowNs() + 50'000'000ULL;
+            rebuild_queue_.push_back(std::move(retry));
+            rebuild_cv_.notify_all();
         }
     }
     if (!rebuild_status.ok()) {
@@ -1291,6 +1386,7 @@ bool StandaloneProbeResourceProvider::waitForRebuilds(uint64_t timeout_ms) {
 void StandaloneProbeResourceProvider::handoffUnproven(
     const ProbeHandoff& handoff) {
     std::lock_guard<std::mutex> lock(mutex_);
+    SnapshotUpdate snapshot_update{this};
     quarantine_.push_back(handoff);
     LOG_EVERY_N(INFO, 100)
         << "UB standalone probe provider: quarantined probe handoff token="
@@ -1301,12 +1397,14 @@ void StandaloneProbeResourceProvider::handoffUnproven(
 void StandaloneProbeResourceProvider::setAvailabilitySink(
     ProbeAvailabilitySink* sink) {
     std::lock_guard<std::mutex> lock(mutex_);
+    SnapshotUpdate snapshot_update{this};
     availability_sink_ = sink;
 }
 
 void StandaloneProbeResourceProvider::setCompletionSink(
     ProbeCompletionSink sink) {
     std::lock_guard<std::mutex> lock(mutex_);
+    SnapshotUpdate snapshot_update{this};
     completion_sink_ = std::move(sink);
 }
 
@@ -1314,6 +1412,19 @@ Status StandaloneProbeResourceProvider::rebuildPortLocked(
     PortState& port, uint64_t error_epoch,
     std::vector<Completion>& completions) {
     (void)error_epoch;
+    retryRetainedLocked();
+    // Count distinct retirement proofs: a segment-only retirement and a
+    // handle-only rollback can belong to different generations.
+    size_t retired = port.retained_jetties.size();
+    for (const auto& page : retired_pages_) {
+        if (page.local_nic != port.config.local_nic) continue;
+        const bool counted = std::any_of(
+            port.retained_jetties.begin(), port.retained_jetties.end(),
+            [&](const auto& handle) { return handle.proof == page.proof; });
+        if (!counted) ++retired;
+    }
+    if (retired >= params_.max_retired_generations_per_port)
+        return Status::TooManyRequests("probe retired generation limit");
     const uint64_t old_generation = port.config.generation;
     if (!port.probe_jetty || (!port.probe_jfc && !port.config.shared_jfc)) {
         return Status::InvalidArgument("probe port has no Jetty/JFC");
@@ -1325,6 +1436,11 @@ Status StandaloneProbeResourceProvider::rebuildPortLocked(
 
     const uint32_t timeout_ms = static_cast<uint32_t>(
         std::min<uint64_t>(params_.timeout_ms, UINT32_MAX));
+    // Publish a real versioned admission change before the irreversible ERROR
+    // transition. Readers never infer health from mutex availability.
+    port.lane_drained = true;
+    bumpPublicationEpochLocked();
+    publishSnapshotLocked();
     auto status =
         adapter_->quiesceJetty(port.probe_jetty, timeout_ms, completions);
     if (!status.ok()) return status;
@@ -1336,20 +1452,28 @@ Status StandaloneProbeResourceProvider::rebuildPortLocked(
     void* new_source_memory = nullptr;
     const size_t page = pageSize();
     auto rollback_replacement = [&] {
+        auto proof = std::make_shared<RetirementProof>();
+        proof->destroyed = !new_jetty;
         if (new_jetty) {
-            if (retireProbeJetty(adapter_, new_jetty, kProbeRetireTimeoutMs)
-                    .ok()) {
-                (void)adapter_->deleteJetty(new_jetty);
-            }
-            if (new_jetty) {
-                port.retained_jetties.push_back(std::move(new_jetty));
+            const Status reset =
+                retireProbeJetty(adapter_, new_jetty, kProbeRetireTimeoutMs);
+            DeleteOutcome outcome;
+            outcome.kind = DeleteOutcome::Kind::kRetained;
+            if (reset.ok())
+                outcome = adapter_->deleteJettyWithOutcome(new_jetty);
+            proof->destroyed = outcome.kind == DeleteOutcome::Kind::kConsumed;
+            if (!proof->destroyed) {
+                port.retained_jetties.push_back(RetiredJetty{
+                    std::move(new_jetty), proof, reset.ok(),
+                    outcome.kind == DeleteOutcome::Kind::kRetained});
             }
         }
-        if (new_source) (void)adapter_->unregisterLocalSegment(new_source);
+        if (new_source && proof->destroyed)
+            (void)adapter_->unregisterLocalSegment(new_source);
         if (new_source) {
             retired_pages_.push_back(
                 RetiredPage{std::move(new_source), new_source_memory, page,
-                            old_generation, port.config.local_nic});
+                            old_generation, port.config.local_nic, proof});
         } else if (new_source_memory) {
             std::free(new_source_memory);
         }
@@ -1404,6 +1528,7 @@ Status StandaloneProbeResourceProvider::rebuildPortLocked(
     const uint64_t next_generation = old_generation + 1;
     PortState next = port;
     next.probe_jetty = new_jetty;
+    next.lane_drained = false;
     next.source_segment = new_source;
     next.source_memory = new_source_memory;
     next.source_size = page;
@@ -1441,6 +1566,7 @@ Status StandaloneProbeResourceProvider::rebuildPortLocked(
     port.source_memory = nullptr;
     port.source_size = 0;
     port.probe_jetty = std::move(new_jetty);
+    port.lane_drained = false;
     port.source_segment = std::move(new_source);
     port.source_memory = new_source_memory;
     port.source_size = page;
@@ -1456,30 +1582,25 @@ Status StandaloneProbeResourceProvider::rebuildPortLocked(
     // reset -> delete); a failure here only affects reclamation and must never
     // roll back the published generation. Keep the handle for a shutdown retry
     // instead of dropping an unproven native object.
-    auto reset_status =
+    auto proof = std::make_shared<RetirementProof>();
+    const Status reset_status =
         retireProbeJetty(adapter_, old_jetty, kProbeRetireTimeoutMs);
-    if (reset_status.ok()) {
-        auto delete_status = adapter_->deleteJetty(old_jetty);
-        if (delete_status.ok()) {
-            old_jetty.reset();
-        } else {
-            LOG(WARNING) << "UB probe: old Jetty delete failed, retained for "
-                            "shutdown: "
-                         << delete_status.ToString();
-        }
-    } else {
-        LOG(WARNING) << "UB probe: old Jetty reset failed, retained for "
-                        "shutdown: "
-                     << reset_status.ToString();
-    }
-    const bool old_jetty_proven_gone = !old_jetty;
-    if (old_jetty) port.retained_jetties.push_back(std::move(old_jetty));
+    DeleteOutcome outcome;
+    outcome.kind = DeleteOutcome::Kind::kRetained;
+    if (reset_status.ok())
+        outcome = adapter_->deleteJettyWithOutcome(old_jetty);
+    proof->destroyed = outcome.kind == DeleteOutcome::Kind::kConsumed;
+    const bool old_jetty_proven_gone = proof->destroyed;
+    if (!old_jetty_proven_gone)
+        port.retained_jetties.push_back(
+            RetiredJetty{std::move(old_jetty), proof, reset_status.ok(),
+                         outcome.kind == DeleteOutcome::Kind::kRetained});
     if (!old_jetty_proven_gone) {
         // The old Jetty is unproven: its page stays registered and parked so
         // no in-flight DMA can land in freed memory (INV-1).
-        retired_pages_.push_back(
-            RetiredPage{std::move(old_source), old_source_memory,
-                        old_source_size, old_generation, port.config.local_nic});
+        retired_pages_.push_back(RetiredPage{
+            std::move(old_source), old_source_memory, old_source_size,
+            old_generation, port.config.local_nic, proof});
     } else if (old_jetty_proven_gone && old_source) {
         // The old Jetty is proven gone: release its page now.
         const Status unregistered =
@@ -1490,10 +1611,9 @@ Status StandaloneProbeResourceProvider::rebuildPortLocked(
             LOG(WARNING) << "UB probe: old source page unregister failed, "
                             "retained for shutdown: "
                          << unregistered.ToString();
-            retired_pages_.push_back(
-                RetiredPage{std::move(old_source), old_source_memory,
-                            old_source_size, old_generation,
-                            port.config.local_nic});
+            retired_pages_.push_back(RetiredPage{
+                std::move(old_source), old_source_memory, old_source_size,
+                old_generation, port.config.local_nic, proof});
         }
     }
     return Status::OK();
@@ -1526,7 +1646,8 @@ void StandaloneProbeResourceProvider::releaseProvenRetiredPagesLocked() {
     for (auto& page : retired_pages_) {
         // A retired generation is only unreachable once its port is proven
         // destroyed: the replacement Jetty delete of a rebuild may have failed.
-        if (!portDestroyedLocked(page.local_nic)) {
+        if (!(page.proof && page.proof->destroyed) &&
+            !portDestroyedLocked(page.local_nic)) {
             retained.push_back(std::move(page));
             continue;
         }
@@ -1564,11 +1685,14 @@ Status StandaloneProbeResourceProvider::shutdown() {
     if (maintenance_.joinable()) maintenance_.join();
 
     std::lock_guard<std::mutex> lock(mutex_);
+    SnapshotUpdate snapshot_update{this};
     if (shut_down_) return Status::OK();
     // "Stop taking work" is independent of "resources are released": a failed
     // cleanup keeps shut_down_ false so this call can be retried, while
     // accepting_ already blocks new probe graph work.
     accepting_ = false;
+    bumpPublicationEpochLocked();
+    publishSnapshotLocked();
 
     Status first_error = Status::OK();
     size_t orphaned = 0;
@@ -1637,22 +1761,8 @@ StandaloneProbeResourceProvider::closeStats() const {
 
 std::vector<StandaloneProbeResourceProvider::PortView>
 StandaloneProbeResourceProvider::portViews() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    std::vector<PortView> views;
-    views.reserve(ports_.size());
-    for (const auto& port : ports_) {
-        if (port.lifecycle != PortLifecycle::kActive || !port.probe_jetty)
-            continue;
-        views.push_back(PortView{
-            port.config.local_nic, port.config.generation,
-            port.probe_jetty->id(),
-            reinterpret_cast<uint64_t>(port.source_memory), 1,
-            port.source_generation, port.owns_jfc, port.probe_jetty->uasid(),
-            port.config.context ? port.config.context->deviceInfo().eid
-                                : std::string(),
-            port.topology_name, port.native_device_name});
-    }
-    return views;
+    std::lock_guard<std::mutex> lock(snapshot_mutex_);
+    return cached_port_views_;
 }
 
 std::vector<StandaloneProbeResourceProvider::LocalAreaView>

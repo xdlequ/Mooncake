@@ -252,6 +252,15 @@ class StandaloneProbeResourceProvider final : public ProbeResourceProvider {
         kOrphaned = 3,
     };
 
+    struct RetirementProof {
+        bool destroyed = false;
+    };
+    struct RetiredJetty {
+        JettyPtr jetty;
+        std::shared_ptr<RetirementProof> proof;
+        bool reset_done = false;
+        bool retryable = true;
+    };
     struct PortState {
         ProbeLocalPortConfig config;
         std::string port_id;
@@ -265,6 +274,7 @@ class StandaloneProbeResourceProvider final : public ProbeResourceProvider {
         // when the Jetty that could still write through it is proven gone and
         // the segment that maps it is proven unregistered.
         bool jetty_destroyed{false};
+        bool lane_drained{false};
         bool jfc_destroyed{false};
         bool source_seg_unregistered{false};
         bool area_seg_unregistered{false};
@@ -279,7 +289,7 @@ class StandaloneProbeResourceProvider final : public ProbeResourceProvider {
         // Replaced probe Jetty generations whose native reset/delete did not
         // succeed at rebuild time. They are retained so shutdown() can retry
         // the provider contract instead of dropping an unproven handle (INV-1).
-        std::vector<JettyPtr> retained_jetties;
+        std::vector<RetiredJetty> retained_jetties;
         LocalSegmentPtr source_segment;
         void* source_memory{nullptr};
         size_t source_size{0};
@@ -296,6 +306,7 @@ class StandaloneProbeResourceProvider final : public ProbeResourceProvider {
         uint64_t error_epoch{0};
         PathVersion path;
         Status reason;
+        uint64_t retry_at_ns{0};
     };
 
     struct RetiredPage {
@@ -304,8 +315,17 @@ class StandaloneProbeResourceProvider final : public ProbeResourceProvider {
         size_t size{0};
         uint64_t generation{0};
         Topology::NicID local_nic{-1};
+        std::shared_ptr<RetirementProof> proof;
     };
 
+    struct SnapshotUpdate {
+        const StandaloneProbeResourceProvider* owner;
+        ~SnapshotUpdate() { owner->publishSnapshotLocked(); }
+    };
+    ProbeLocalPublication publicationLocked() const;
+    std::vector<PortView> portViewsLocked() const;
+    void publishSnapshotLocked() const noexcept;
+    void retryRetainedLocked();
     void maintenanceLoop();
     void processRetire(const RetireRequest& request);
     Status discoverLocked();
@@ -357,6 +377,9 @@ class StandaloneProbeResourceProvider final : public ProbeResourceProvider {
     bool auto_discover_{false};
     bool declared_mode_{false};
     bool ports_bound_{false};
+    mutable std::mutex snapshot_mutex_;
+    mutable ProbeLocalPublication cached_publication_;
+    mutable std::vector<PortView> cached_port_views_;
     std::string publication_segment_;
     uint64_t publication_node_incarnation_{1};
     uint64_t publication_topology_epoch_{1};

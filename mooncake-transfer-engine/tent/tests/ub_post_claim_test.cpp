@@ -157,8 +157,10 @@ TEST(UbPostClaimTest, RetireFaultedReleasesTheMemberAndItsBudget) {
                     .ok());
     const auto stats = fixture.pool().stats();
     EXPECT_EQ(stats.in_use_members, 0U);
-    // A retired member never returns to the idle stack (INV07).
-    EXPECT_EQ(fixture.pool().servingCount(PoolFixture::key()), 0U);
+    // A retired member never returns to the idle stack (INV07). Installation
+    // prefilled two members, so only the untouched spare keeps serving.
+    EXPECT_EQ(fixture.pool().servingCount(PoolFixture::key()), 1U);
+    EXPECT_EQ(fixture.pool().idleCount(PoolFixture::key()), 1U);
     // The delete went through the adapter, so the native handle count dropped.
     EXPECT_EQ(fixture.adapter()->liveJettyCount(), live_before - 1);
 }

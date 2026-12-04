@@ -30,7 +30,8 @@ class PoolFixture {
     explicit PoolFixture(size_t jfc_count = 1, size_t desired_serving = 1,
                          uint64_t credit_capacity = 8,
                          size_t quarantine_budget = 64,
-                         std::shared_ptr<TombstoneTable> tombstones = nullptr) {
+                         std::shared_ptr<TombstoneTable> tombstones = nullptr,
+                         bool prefill = true) {
         adapter_ = std::make_shared<fake::FakeUrmaAdapter>(fake::fakeDevice());
         (void)adapter_->initialize();
         adapter_->setAutoBindCreatedJetties(true);
@@ -57,7 +58,7 @@ class PoolFixture {
         pool_ = std::make_shared<SendJettyPool>(adapter_, context_handle_,
                                                 jfcs_, budget_, kDeviceKey,
                                                 credits_, options);
-        (void)pool_->prefill(key(), desired_serving);
+        if (prefill) (void)pool_->prefill(key(), desired_serving);
     }
 
     ~PoolFixture() {

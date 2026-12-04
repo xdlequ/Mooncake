@@ -12,6 +12,8 @@
 // stopping pool) each have their own case.
 
 #include <gtest/gtest.h>
+#include <future>
+#include "tent/transport/ub/jetty_drain_controller.h"
 
 #include <array>
 #include <atomic>
@@ -47,8 +49,7 @@ class UbWorkersTestPeer {
     static void failSecondEnqueue() {
         UbWorkers::fail_second_enqueue_for_test_ = true;
     }
-    // Forces the degraded fence path: no control executor, so scanTimeouts
-    // executes the fence inline while it holds endpoint_drain_mutex_.
+    // Remove the worker executor while keeping the independent drain executor.
     static void dropControlExecutor(UbWorkers& workers) {
         workers.stopControlExecutor();
     }
@@ -238,6 +239,8 @@ class PooledDataPath {
         pool_options.max_creating = 2;
         pool_options.initial_size = desired_serving_;
         pool_options.background_refill = true;
+        pool_options.background_delete = true;
+        pool_options.async_drain = true;
         pool_options.refill_interval_ms = refill_interval_ms_;
         if (rm_mode_) {
             pool_options.jetty_options.transport_mode = JettyTransportMode::kRm;
@@ -300,6 +303,50 @@ class PooledDataPath {
             }
             return out->bind(peer);
         };
+        if (control_executor_) {
+            drain_executor_ = control_executor_;
+        } else {
+            auto executor =
+                std::make_shared<ThreadedControlExecutor>("integration-drain");
+            if (!executor->start()) return false;
+            drain_executor_ = executor;
+        }
+        std::weak_ptr<SendJettyPool> weak = pool_;
+        DrainCallbacks callbacks;
+        callbacks.resolveJetty = [weak](const PoolLaneKey& lane) {
+            auto pool = weak.lock();
+            return pool ? pool->drainJettyFor(lane) : nullptr;
+        };
+        callbacks.markDeleteReady = [weak](const PoolLaneKey& lane,
+                                           uint64_t epoch) {
+            if (auto pool = weak.lock())
+                (void)pool->markDrainDeleteReady(lane, epoch);
+        };
+        callbacks.quarantine = [weak](const PoolLaneKey& lane,
+                                      const std::string& reason) {
+            if (auto pool = weak.lock())
+                (void)pool->quarantineDrain(lane, reason);
+        };
+        callbacks.settleDrainedWr = [this](const Completion& cr, uint64_t jfc) {
+            return workers_->settleDrainedWr(cr, jfc);
+        };
+        callbacks.responsibilityConverged = [this](const LaneRefKey& lane) {
+            return workers_->pooledLaneConverged(lane);
+        };
+        callbacks.onHardwareFenceProven = [this](const LaneRefKey& lane,
+                                                 uint64_t epoch) {
+            workers_->onPooledFenceProven(lane, epoch);
+        };
+        drain_controller_ = std::make_shared<JettyDrainController>(
+            adapter_, nullptr, drain_executor_.get(), std::move(callbacks),
+            DrainOptions{});
+        context_->attachDrainController(drain_controller_);
+        pool_->attachDrainController(drain_controller_);
+        adapter_->setModifyGate([this](uint32_t id, uint64_t) {
+            // Fake created Jettys rotate across these JFCs.
+            for (const auto& jfc : context_->jfcs())
+                adapter_->injectEntityMarker(jfc->handle(), id);
+        });
         workers_ = std::make_unique<UbWorkers>(
             adapter_, contexts_, topology_, manager_.get(), buffers_.get(),
             rails_.get(), quota_.get(), params, std::move(resolver),
@@ -314,7 +361,23 @@ class PooledDataPath {
 
     bool stop() {
         bool ok = true;
-        if (workers_) ok = workers_->stop().ok() && ok;
+        if (workers_) {
+            auto stopped = std::async(std::launch::async,
+                                      [this] { return workers_->stop(); });
+            while (stopped.wait_for(std::chrono::milliseconds(1)) !=
+                   std::future_status::ready) {
+                if (auto manual =
+                        std::dynamic_pointer_cast<ManualControlExecutor>(
+                            drain_executor_))
+                    (void)manual->runAll();
+            }
+            ok = stopped.get().ok() && ok;
+        }
+        if (drain_controller_) drain_controller_->stop();
+        if (auto threaded = std::dynamic_pointer_cast<ThreadedControlExecutor>(
+                drain_executor_))
+            threaded->stop();
+        adapter_->clearModifyGate();
         workers_.reset();
         if (endpoints_) ok = endpoints_->clear().ok() && ok;
         endpoints_.reset();
@@ -393,6 +456,8 @@ class PooledDataPath {
     std::shared_ptr<SendJettyPool> pool_;
 
     std::shared_ptr<ControlExecutor> control_executor_;
+    std::shared_ptr<ControlExecutor> drain_executor_;
+    std::shared_ptr<JettyDrainController> drain_controller_;
     LocalDeviceFailureHandler device_failure_handler_;
 
     uint32_t slice_timeout_ms_{5000};
@@ -563,7 +628,8 @@ TEST(UbPoolIntegrationTest, TimeoutFenceRetiresTheLeasedMemberUnderStop) {
     // Jetty the WR was posted through - not an endpoint Jetty.
     const auto post_ids = path.adapter()->postJettyIds();
     ASSERT_EQ(post_ids.size(), 1U);
-    EXPECT_EQ(path.adapter()->lastQuiescedJettyId(), post_ids.front());
+    EXPECT_EQ(path.adapter()->lastFinishedJettyId(), post_ids.front());
+    EXPECT_EQ(path.adapter()->quiesceCalls(), 0U);
     EXPECT_TRUE(path.workers().stop().ok());
     EXPECT_TRUE(PooledDataPath::waitFor(
         [&] { return task->transferStatus().s != PENDING; }));
@@ -610,7 +676,7 @@ TEST(UbPoolIntegrationTest, ShutdownSettlesAnInflightLeaseWithoutLeaking) {
 // ub_transport.cpp passes UbWorkers::onPooledFenceProven as
 // DrainCallbacks::onHardwareFenceProven). Direct invocation here, but the
 // record is claimed by the *real* timeout scan first (the manual control
-// executor keeps the legacy fence job queued, so the proof - not the fence -
+// executor keeps the drain pump queued, so the proof - not the fence -
 // is what settles). The proof releases the credit and the lease exactly
 // once, and a repeated proof for the settled lane is a no-op (no double
 // settle, no double release).
@@ -668,19 +734,21 @@ TEST(UbPoolIntegrationTest, FenceProofSettlesTheScanMarkedRecord) {
     EXPECT_EQ(path.pool().stats().in_use_members, 1U);
     // Wait until the real scan marked the second record as well (its fence job
     // queues behind the first one), then the correct epoch settles it.
-    ASSERT_TRUE(executor->waitPending(2));
+    ASSERT_TRUE(PooledDataPath::waitFor([&] {
+        return path.workers().businessStats().pooled_async_retire_submitted ==
+               2;
+    }));
     path.workers().onPooledFenceProven(lane2, /*retirement_epoch=*/1);
     EXPECT_TRUE(PooledDataPath::waitFor(
         [&] { return second->transferStatus().s != PENDING; }));
     EXPECT_EQ(second->transferStatus().s, TIMEOUT);
 
-    // The queued legacy fence jobs see settled records only; running them
+    // The queued drain pumps see settled records only; running them
     // must not double-settle or double-release anything.
     EXPECT_GT(executor->runAll(), 0U);
     EXPECT_EQ(path.pool().stats().double_returns, 0U);
     EXPECT_EQ(path.credits().outstanding(0), 0U);
-    EXPECT_TRUE(path.workers().stop().ok());
-    (void)path.adapter()->shutdown();
+    EXPECT_TRUE(path.stop());
 }
 
 // R4: the fence proof is fence evidence, never timeout evidence by itself. A
@@ -990,11 +1058,9 @@ TEST(UbPoolIntegrationTest, LaneConvergenceIsScopedByContextIncarnation) {
         [&] { return task->transferStatus().s != PENDING; }));
 }
 
-// D1 regression: when no control executor exists, scanTimeouts holds
-// endpoint_drain_mutex_ and the fence must reuse that lock, not take it again.
-// A non-recursive std::mutex re-entry would deadlock the poller on the first
-// deadline timeout (the pre-F6a code had one lock for both steps).
-TEST(UbPoolIntegrationTest, DegradedFencePathDoesNotSelfDeadlock) {
+// Removing the worker control executor must not block the independent pooled
+// drain chain or force its native work onto the poller.
+TEST(UbPoolIntegrationTest, IndependentDrainSurvivesWorkerExecutorRemoval) {
     PooledDataPath path(/*slice_timeout_ms=*/20, /*desired_serving=*/1);
     ASSERT_TRUE(path.start());
     path.adapter()->holdNextCompletion();
@@ -1007,7 +1073,10 @@ TEST(UbPoolIntegrationTest, DegradedFencePathDoesNotSelfDeadlock) {
         [&] { return task->transferStatus().s != PENDING; },
         std::chrono::seconds(5)));
     EXPECT_EQ(task->transferStatus().s, TIMEOUT);
-    // No job was ever submitted: the fence ran inline.
+    // The independent controller handles retirement; no legacy fence is
+    // submitted.
+    EXPECT_EQ(path.workers().businessStats().pooled_async_retire_submitted, 1U);
+    EXPECT_EQ(path.adapter()->quiesceCalls(), 0U);
     EXPECT_EQ(path.workers().businessStats().timeout_fence_submitted, 0U);
     EXPECT_EQ(path.workers().businessStats().timeout_fence_rejected, 0U);
     EXPECT_TRUE(path.stop());
@@ -1119,7 +1188,8 @@ TEST(UbPoolIntegrationTest, TimeoutFenceRunsOffThePoller) {
     // The scan claimed the timeout and queued the native fence, without
     // running it yet.
     ASSERT_TRUE(executor->waitPending(1));
-    EXPECT_EQ(path.workers().businessStats().timeout_fence_submitted, 1U);
+    EXPECT_EQ(path.workers().businessStats().timeout_fence_submitted, 0U);
+    EXPECT_EQ(path.workers().businessStats().pooled_async_retire_submitted, 1U);
     EXPECT_EQ(fenced->transferStatus().s, PENDING);
 
     // The poller is still serving: a second WR completes while the fence waits.
@@ -1136,8 +1206,8 @@ TEST(UbPoolIntegrationTest, TimeoutFenceRunsOffThePoller) {
     EXPECT_TRUE(path.stop());
 }
 
-// F6a failure policy: a refused fence submit must keep the record registered
-// and let the next scan retry instead of dropping the obligation.
+// A refused drain registration retains its record until real completion
+// evidence arrives; executor recovery alone is not a hardware proof.
 TEST(UbPoolIntegrationTest, RejectedTimeoutFenceKeepsTheRecord) {
     auto executor = std::make_shared<ManualControlExecutor>(/*capacity=*/0);
     PooledDataPath path(/*slice_timeout_ms=*/20, /*desired_serving=*/1,
@@ -1150,18 +1220,19 @@ TEST(UbPoolIntegrationTest, RejectedTimeoutFenceKeepsTheRecord) {
     auto task = path.makeTask(/*slice_count=*/1);
     ASSERT_TRUE(path.workers().submit(task).ok());
     ASSERT_TRUE(PooledDataPath::waitFor([&] {
-        return path.workers().businessStats().timeout_fence_rejected >= 1;
+        return path.workers().businessStats().pooled_async_retire_rejected >= 1;
     }));
     EXPECT_EQ(path.workers().inflightCount(), 1U);
     EXPECT_EQ(task->transferStatus().s, PENDING);
 
-    // Capacity returns: the next scan retries and the queued fence settles it.
-    executor->setCapacity(64);
-    ASSERT_TRUE(executor->waitPending(1));
-    EXPECT_GT(executor->runAll(), 0U);
+    // A refused registration never retries through a synchronous fence.
+    EXPECT_EQ(path.workers().businessStats().timeout_fence_submitted, 0U);
+    ASSERT_EQ(path.adapter()->completePending(), 1U);
     ASSERT_TRUE(PooledDataPath::waitFor(
         [&] { return task->transferStatus().s != PENDING; }));
     EXPECT_EQ(task->transferStatus().s, TIMEOUT);
+    ASSERT_TRUE(path.pool().drainQuarantined().ok());
+    executor->setCapacity(64);
     EXPECT_TRUE(path.stop());
 }
 
@@ -1307,7 +1378,7 @@ TEST(UbPoolIntegrationTest, DrainQuarantinesFailedDeletesAndReleasesBudget) {
     ASSERT_TRUE(PooledDataPath::waitFor(
         [&] { return path.budget().snapshot(kDeviceKey).total_jetties == 1; }));
 
-    // Two consecutive failures: drainIdle() and the retry right after it.
+    // Two consecutive failures, each on its own explicit shutdown attempt.
     path.adapter()->failJettyDeletes(2);
     // S1-R3: the shutdown barrier must *report* a member whose destruction is
     // still unproven instead of claiming a clean teardown. Everything it needs
@@ -1319,13 +1390,17 @@ TEST(UbPoolIntegrationTest, DrainQuarantinesFailedDeletesAndReleasesBudget) {
     EXPECT_EQ(quarantined.quarantined_jetties, 1U);
     EXPECT_GT(path.pool().stats().quarantined_members, 0U);
 
+    EXPECT_FALSE(path.pool().drainQuarantined().ok());
+    EXPECT_EQ(path.pool().unprovenCount(), 1U);
+    EXPECT_EQ(path.budget().snapshot(kDeviceKey).total_jetties, 1U);
+
     // The third attempt is not injected: the member is deleted and the budget
     // is released only now.
     ASSERT_TRUE(path.pool().drainQuarantined().ok());
     EXPECT_EQ(path.pool().unprovenCount(), 0U);
     EXPECT_EQ(path.budget().snapshot(kDeviceKey).total_jetties, 0U);
     EXPECT_EQ(path.pool().stats().quarantined_members, 0U);
-    (void)path.adapter()->shutdown();
+    EXPECT_TRUE(path.stop());
 }
 
 // W3 review B3: makeBootstrapDesc must advertise the transport mode, otherwise

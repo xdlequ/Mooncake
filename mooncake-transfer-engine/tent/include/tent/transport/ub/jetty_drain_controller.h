@@ -113,8 +113,8 @@ struct DrainStats {
 };
 
 struct DrainOptions {
-    // Total budget from beginDrain() to DELETE_READY (design §10.1). Reaching
-    // it is responsibility-unknown, never a delete permission.
+    // Accepted for configuration compatibility; asynchronous retirement has
+    // no evidence deadline. Caller shutdown waits use stop_timeout_ms.
     uint32_t retire_timeout_ms = 1000;
     // S1-5: bounded wait for one stop attempt of the shutdown drain's
     // synchronous fence. A provider call is never force-interrupted; on
@@ -125,10 +125,8 @@ struct DrainOptions {
     uint32_t flush_batch = 64;
     // Re-arm delay of the drain tick while entries are pending.
     uint32_t tick_interval_ms = 1;
-    // Consecutive *provider* drain failures that declare the provider unable
-    // to drain (design §9). Only a missing marker (deadline) or a provider
-    // contract violation counts; a local quarantine (entity event on the Jetty,
-    // lost handle, responsibility not converged) never escalates.
+    // Accepted for configuration compatibility; failures isolate their member
+    // and never disable asynchronous retirement for other lanes.
     uint32_t quarantine_threshold = 3;
     // Injectable clock (tests use a fake one). Empty means steady_clock.
     std::function<uint64_t()> now_fn;
@@ -154,7 +152,6 @@ struct DrainEntry {
     PoolKey pool_key{};
     uint64_t error_epoch = 0;
     uint64_t jfc_index = 0;
-    uint64_t deadline_ns = 0;
     uint64_t started_ns = 0;
     // Responsibility-convergence evidence (§5.3). Every field is derived from
     // an existing facility; no counter is added to PoolMember.
@@ -285,24 +282,17 @@ class JettyDrainController {
     void quarantineEntry(const std::shared_ptr<DrainEntry>& entry,
                          const std::string& reason, bool timed_out);
     void markDeleteReady(const std::shared_ptr<DrainEntry>& entry);
-    void noteDrainFailureLocked();
-    void noteDrainSuccessLocked();
 
     const std::shared_ptr<UrmaAdapter> adapter_;
     const TombstoneTable* tombstones_;
     ControlExecutor* executor_;
     DrainCallbacks callbacks_;
     const DrainOptions options_;
-    const uint64_t timeout_ns_;
     const uint64_t tick_interval_ns_;
 
     mutable std::mutex mutex_;
     std::unordered_map<uint64_t, std::shared_ptr<DrainEntry>> entries_;
     DrainStats stats_;
-    // Set once the provider proved unable to drain (§9): new faults go straight
-    // to quarantine and the transport may apply its admission brake.
-    bool async_drain_supported_ = true;
-    uint32_t consecutive_failures_ = 0;
     bool stop_ = false;
     bool stopping_ = false;
     // At most one task of each kind is armed at a time. An urgent event (marker

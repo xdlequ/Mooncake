@@ -450,6 +450,10 @@ TEST(UbProbeStandaloneProviderTest, RebuildPushesTheNewPublicationEpoch) {
     EXPECT_EQ(replaced.port->previous_generation, 1U);
     EXPECT_TRUE(replaced.port->previous_drained);
 
+    // Drop the snapshot taken before the rebuild: it still owns the retired
+    // generation's Jetty handle, and shutdown deliberately refuses to delete a
+    // handle someone else can still reach (INV-1).
+    graph = ProbeGraph{};
     ASSERT_TRUE(provider.shutdown().ok());
     EXPECT_TRUE(adapter->closeContext(context).ok());
     EXPECT_TRUE(adapter->shutdown().ok());

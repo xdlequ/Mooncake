@@ -71,11 +71,12 @@ struct UbJettyPoolParams {
     // compatible schema but never trigger adaptive resizing.
     uint32_t business_desired_serving = 6;
     uint32_t business_initial_size = 6;
+    uint32_t business_refill_extra_size = 6;
     uint32_t business_min_size = 6;
     uint32_t business_max_size = 6;
     uint32_t refill_interval_ms = 50;
-    // Upper bound for the hardware retirement fence. In asynchronous mode it is
-    // the total budget from beginDrain() to DELETE_READY.
+    // Legacy synchronous fence budget. Async retirement waits for evidence
+    // without a deadline; stop_timeout_ms bounds the caller wait.
     uint32_t retire_timeout_ms = 1000;
     // S1-5: bounded cleanup wait for one stop attempt of the pooled send
     // chain (the shutdown drain's fence budget). Reaching it leaves the
@@ -83,13 +84,12 @@ struct UbJettyPoolParams {
     // reporting a cleanup success that was not proven.
     uint32_t stop_timeout_ms = 1000;
     // Asynchronous drain chain (design §10.1). true is the design default;
-    // false is a bisection lever that restores the synchronous quiesce on the
-    // error path, never a production fallback.
+    // Pooled RM requires true; explicit false is only accepted outside pooling.
     bool async_drain = true;
     // Bound on flushJettyOnce() rounds per control tick.
     uint32_t drain_flush_batch = 64;
-    // Consecutive failed drains after which the provider is declared unable to
-    // drain and new faults are quarantined (design §9).
+    // Legacy compatibility setting; member failures no longer trip a global
+    // retirement circuit breaker.
     uint32_t drain_quarantine_threshold = 3;
     // Creation-backoff cap (design §7.3 BACKOFF). Distinct from
     // endpoint_cooldown_ms, which throttles endpoint re-resolution.
@@ -428,6 +428,9 @@ struct UbParams {
             config, "transports/ub/jetty_pool/business_desired_serving",
             "transports/ub/send_pool/desired_per_context", desired_serving));
         parsed.jetty_pool.business_desired_serving = desired_serving;
+        CHECK_STATUS(readNonNegative(
+            config, "transports/ub/jetty_pool/business_refill_extra_size",
+            desired_serving, parsed.jetty_pool.business_refill_extra_size));
 
         uint32_t initial_size = desired_serving;
         CHECK_STATUS(readPositive(
@@ -614,6 +617,10 @@ struct UbParams {
         CHECK_STATUS(readPositive(config, "transports/ub/probe/timeout_ms",
                                   parsed.probe.timeout_ms,
                                   parsed.probe.timeout_ms));
+        CHECK_STATUS(readPositive(
+            config, "transports/ub/probe/max_retired_generations_per_port",
+            parsed.probe.max_retired_generations_per_port,
+            parsed.probe.max_retired_generations_per_port));
         CHECK_STATUS(readPositive(config, "transports/ub/probe/peer_budget",
                                   parsed.probe.peer_budget,
                                   parsed.probe.peer_budget));
@@ -802,14 +809,21 @@ struct UbParams {
                     "transports/ub/trans_mode=rm");
             }
         } else if (parsed.jetty_pool.enable) {
-            if (!parsed.send_pool.background_refill) {
+            if (!parsed.send_pool.background_refill ||
+                !parsed.send_pool.background_delete) {
                 return Status::InvalidArgument(
-                    "pooled RM requires send_pool/background_refill=true");
+                    "pooled RM requires background_refill and "
+                    "background_delete");
             }
-            if (parsed.jetty_pool.business_initial_size >
+            if (!parsed.jetty_pool.async_drain) {
+                return Status::InvalidArgument(
+                    "pooled RM requires async_drain=true; remove the legacy "
+                    "override");
+            }
+            if (parsed.jetty_pool.business_initial_size !=
                 parsed.jetty_pool.business_desired_serving) {
                 return Status::InvalidArgument(
-                    "business_initial_size must not exceed desired_serving");
+                    "pooled RM requires initial_size equal to desired_serving");
             }
             // Pooled RM. M-3: pooling does NOT force probe/enabled. Probing
             // stays an independent decision; the pooled data path only

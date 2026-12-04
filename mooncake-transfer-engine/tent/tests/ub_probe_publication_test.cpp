@@ -8,6 +8,7 @@
 #include <string>
 
 #include "tent/transport/ub/probe_bootstrap.h"
+#include "tent/thirdparty/nlohmann/json.h"
 
 namespace mooncake::tent::ub {
 namespace {
@@ -61,6 +62,22 @@ ProbeBootstrapResponse makeResponse() {
     response.publication_epoch = 11;
     response.ports = {makePort("R0", kEidB)};
     return response;
+}
+
+TEST(UbProbeBootstrapTest, RejectsNegativeAndTruncatedUnsignedFields) {
+    std::string encoded;
+    ASSERT_TRUE(encodeProbeBootstrapRequest(makeRequest(), encoded).ok());
+    const auto original = nlohmann::json::parse(encoded);
+    ProbeBootstrapRequest decoded;
+    auto value = original;
+    value["requester_node_incarnation"] = -1;
+    EXPECT_FALSE(decodeProbeBootstrapRequest(value.dump(), decoded).ok());
+    value = original;
+    value["ports"][0]["jetty"]["id"] = uint64_t{1} << 32;
+    EXPECT_FALSE(decodeProbeBootstrapRequest(value.dump(), decoded).ok());
+    value = original;
+    value["ports"][0]["area"]["descriptor"]["urma_abi_size"] = -1;
+    EXPECT_FALSE(decodeProbeBootstrapRequest(value.dump(), decoded).ok());
 }
 
 TEST(UbProbeBootstrapTest, RequestRoundTripsAndValidates) {

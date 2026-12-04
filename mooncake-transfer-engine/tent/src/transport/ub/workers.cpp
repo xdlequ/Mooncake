@@ -319,6 +319,17 @@ Status UbWorkers::start() {
 }
 
 Status UbWorkers::stop() {
+    const auto stop_deadline =
+        std::chrono::steady_clock::now() +
+        std::chrono::milliseconds(params_.jetty_pool.stop_timeout_ms);
+    const auto remaining_stop_ms = [&] {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= stop_deadline) return uint32_t{0};
+        return static_cast<uint32_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                stop_deadline - now)
+                .count());
+    };
     for (const auto& context : contexts_) {
         if (context && context->pooledSendPool()) {
             context->pooledSendPool()->setAvailabilityCallback({});
@@ -387,7 +398,17 @@ Status UbWorkers::stop() {
     // its claim section any more, so every job that can still touch a native
     // endpoint is already queued. Let them finish before this function starts
     // its own shutdown fences, then retire the executor.
-    drainPendingControlJobs();
+    if (params_.jetty_pool.enable) {
+        std::unique_lock<std::mutex> lock(control_jobs_mutex_);
+        if (!control_jobs_cv_.wait_for(
+                lock, std::chrono::milliseconds(remaining_stop_ms()),
+                [this] { return control_jobs_pending_ == 0; })) {
+            return Status::TooManyRequests(
+                "pooled stop awaits control jobs; dependencies retained");
+        }
+    } else {
+        drainPendingControlJobs();
+    }
     stopControlExecutor();
 
     // Snapshot all native work after posting threads have joined; no new WR
@@ -407,6 +428,7 @@ Status UbWorkers::stop() {
         for (const auto& [_, record] : records_) {
             still_inflight.push_back(record);
             if (!record) continue;
+            if (record->pool && record->pool->asyncRetireAvailable()) continue;
             if (record->pool && record->lease.valid()) {
                 const auto member = record->lease.member();
                 if (member && member->jetty) {
@@ -450,6 +472,23 @@ Status UbWorkers::stop() {
     }
     if (!fence_error.ok()) {
         return fence_error;
+    }
+    // Production pooled RM drains through the existing controller while
+    // Poll, gates and worker callbacks are still live.
+    for (const auto& record : still_inflight) {
+        if (!record || !record->pool || !record->pool->asyncRetireAvailable())
+            continue;
+        (void)gate::onTimeout(record->core);
+        registerPooledTimeoutRetire(record);
+    }
+    for (const auto& context : contexts_) {
+        if (context && context->pooledSendPool() &&
+            context->pooledSendPool()->asyncRetireAvailable()) {
+            CHECK_STATUS(
+                params_.jetty_pool.enable
+                    ? context->pooledSendPool()->drainIdle(remaining_stop_ms())
+                    : context->pooledSendPool()->drainIdle());
+        }
     }
     // Pooled fences run after the endpoint fences and before the pollers stop.
     // A failed fence means responsibility is unproven, so the member must NOT
@@ -542,7 +581,9 @@ Status UbWorkers::stop() {
         if (!context) continue;
         auto pool = context->pooledSendPool();
         if (!pool) continue;
-        const Status drained = pool->drainIdle();
+        const Status drained = params_.jetty_pool.enable
+                                   ? pool->drainIdle(remaining_stop_ms())
+                                   : pool->drainIdle();
         // Timeout may leave a pinned shutdown task inside the provider or
         // waiting for the pump. Preserve workers and the entire parent graph
         // until that same task finishes; do not dispatch/close underneath it.
@@ -4088,15 +4129,7 @@ void UbWorkers::onPooledFenceProven(const LaneRefKey& lane,
         retirement_epoch != record->pooled_identity.lease_epoch + 1) {
         return;
     }
-    if (record->core.handler_refs.load(std::memory_order_acquire) != 0) {
-        // D-7 guard: the post call stack is still live on this record, so the
-        // fence evidence must not settle it yet. Unreachable through the
-        // production chain (the drain only starts after the scan proved the
-        // post returned); counted rather than assumed.
-        gate_ctx_.stats.timeout_deferred_by_post_return.fetch_add(
-            1, std::memory_order_relaxed);
-        return;
-    }
+    // Gate stores the proof until the last concurrent handler leaves.
     if (!record->core.timed_out.load(std::memory_order_acquire)) {
         // R4: the timeout scan never claimed this record, so the proof belongs
         // to a retirement the fault path started (retireFaulted after a real
@@ -4113,7 +4146,7 @@ void UbWorkers::onPooledFenceProven(const LaneRefKey& lane,
     // The erase and the "is this record still mine?" check happen in one
     // critical section: if a drained completion already claimed and disposed
     // of the record, this proof must not release the owners again (IN-4).
-    eraseRecord(record->core.token, record.get());
+    // onOwners erases only after handler and resource settlement.
     gate::onFenceProven(record->core, *this, gate_ctx_);
 }
 

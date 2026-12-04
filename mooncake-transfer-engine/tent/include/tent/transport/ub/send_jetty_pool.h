@@ -24,6 +24,7 @@
 #include <deque>
 #include <functional>
 #include <future>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -138,6 +139,7 @@ struct PoolMember {
     // when this is false, so the asynchronous hot path never pays for a
     // second blocking quiesce.
     bool fence_proven = false;
+    bool reset_done = false;
     std::string retire_reason;
     // Native delete attempts that the provider answered with "still valid"
     // (DeleteOutcome::kRetained). Only drives the retry backoff; it is not a
@@ -306,6 +308,7 @@ struct SendJettyPoolOptions {
     // Static Serving (IDLE + IN_USE) per PoolKey. The pool never grows
     // beyond it; all-IN_USE therefore defers instead of expanding (C05).
     size_t desired_serving = 0;
+    size_t refill_extra_size = std::numeric_limits<size_t>::max();
     // Bound on concurrent creations per PoolKey so refill cannot storm the
     // provider.
     size_t max_creating = 2;
@@ -569,6 +572,7 @@ class SendJettyPool final
     // that the pool was not cleanly torn down and retry instead of closing the
     // parent JFC under live members.
     Status drainIdle();
+    Status drainIdle(uint32_t wait_budget_ms);
 
     // Members and leases still owned after the shutdown barrier whose
     // destruction has not been proven: draining + quarantined + in-use +
@@ -627,8 +631,12 @@ class SendJettyPool final
         uint64_t backoff_until_ns = 0;
         uint32_t backoff_attempts = 0;
         bool prefilling = false;
+        std::shared_ptr<TombstoneCapacityReservation> identity_capacity;
+        std::vector<std::weak_ptr<PoolMember>> members;
     };
 
+    size_t ownedCountLocked(PoolBucket& bucket) const;
+    bool reserveCreationLocked(PoolBucket& bucket);
     Status createAndPublish(const PoolKey& pool_key);
     void retireMemberLocked(std::shared_ptr<PoolMember> member,
                             const std::string& reason);
@@ -640,6 +648,7 @@ class SendJettyPool final
     // Breakdown behind unprovenCount(); requires mutex_ to be held.
     struct UnprovenCounts {
         size_t draining = 0;
+        size_t deleting = 0;
         size_t quarantined = 0;
         size_t in_use = 0;
         size_t creating = 0;
@@ -648,8 +657,8 @@ class SendJettyPool final
         // purpose and is retried, so it never fails the shutdown barrier.
         size_t retained = 0;
         [[nodiscard]] size_t total() const {
-            return draining + quarantined + in_use + creating +
-                   static_cast<size_t>(async_outstanding);
+            return draining + deleting + quarantined + retained + in_use +
+                   creating + static_cast<size_t>(async_outstanding);
         }
     };
     [[nodiscard]] UnprovenCounts unprovenLocked() const;
@@ -677,7 +686,7 @@ class SendJettyPool final
     // destruction is proven; otherwise the handle and budget stay quarantined.
     // Returns the cause status when destruction is unproven.
     Status retireUnpublished(JettyPtr jetty, BudgetReservation reservation,
-                             const PoolKey& pool_key);
+                             const PoolKey& pool_key, size_t jfc_index);
     void refreshBackpressureLocked();
     [[nodiscard]] bool admissionBlockedLocked() const;
 
@@ -690,6 +699,7 @@ class SendJettyPool final
     void startWorkers();
     void stopWorkers();
     Status drainIdleImpl();
+    Status drainAsynchronously();
     Status drainQuarantinedImpl();
 
     const std::shared_ptr<UrmaAdapter> adapter_;
