@@ -49,14 +49,17 @@ Status decodeUbDeviceMetadata(const std::string& attrs_json, DeviceInfo& out);
 // transports/ub/device_identities:
 // native_device_name, native_device_path, eid, eid_index, transport_modes
 // and kind. Devices with incomplete identity fields are skipped; the call
-// fails closed when no eligible complete identity exists. Collected identities
-// are stamped PHYSICAL, matching the manual generator
-// (generate_rm_config.py); the RM capability gate at install time
-// still verifies every selected device before any native resource is
-// created.
+// fails closed when no eligible complete identity exists. With
+// physical_only=true (the pooled RM runtime) bonding devices are skipped and
+// every collected identity is stamped PHYSICAL, matching the manual generator
+// (generate_rm_config.py); with physical_only=false (the unpooled RM runtime)
+// bonding devices are collected too and stamped BONDING. The RM capability
+// gate at install time still verifies every selected device before any native
+// resource is created.
 Status collectLocalDeviceIdentities(const std::vector<DeviceInfo>& discovered,
                                     std::vector<DeviceIdentity>& out,
-                                    uint32_t eids_per_device = 1);
+                                    uint32_t eids_per_device = 1,
+                                    bool physical_only = true);
 
 // Serializes identities into the transports/ub/device_identities JSON array
 // schema (the exact layout manual configuration and
@@ -72,10 +75,12 @@ nlohmann::json deviceIdentitiesToJson(
 // native_device_path, eid, eid_index, transport_modes, kind, active) is
 // validated and the call fails closed when the entry is missing or
 // malformed. `remote_topology_id` indexes the peer's own topology (the
-// peer's local NIC ID).
+// peer's local NIC ID). require_physical=true is the pooled RM contract; the
+// unpooled RM runtime passes false and also accepts a BONDING peer device.
 Status anchorPeerIdentityFromSegment(const SegmentDesc& segment,
                                      Topology::NicID remote_topology_id,
-                                     UbExpectedPeerIdentity& out);
+                                     UbExpectedPeerIdentity& out,
+                                     bool require_physical = true);
 
 }  // namespace ub
 }  // namespace tent

@@ -331,6 +331,11 @@ class ProbeLinkManager final : public ProbeAvailabilitySink {
         LinkHealth health{LinkHealth::kEligibleUnverified};
         uint64_t fault_epoch{0};
         uint64_t consecutive_failures{0};
+        // Consecutive business path-fault evidence since the last business
+        // success. A path is isolated only once this reaches
+        // ProbeParams::failure_threshold, so one startup transient cannot
+        // permanently remove an in-service path.
+        uint32_t business_fault_streak{0};
         uint64_t success_count{0};
         // Per-path monotonic sequence: log correlation plus the task-slot
         // ownership assertion used by releaseTaskSlot().
@@ -518,6 +523,10 @@ class ProbeLinkManager final : public ProbeAvailabilitySink {
 
     bool initialized_{false};
     uint64_t graph_epoch_{0};
+    // Deadline (steady ns) before which business path-fault evidence never
+    // isolates a path: endpoints, lanes and the pool are still converging right
+    // after the graph is installed. 0 disables the window.
+    uint64_t business_fault_grace_until_ns_{0};
     // Interface-7 idempotency watermark inside graph_epoch_.
     uint64_t last_applied_seq_{0};
 

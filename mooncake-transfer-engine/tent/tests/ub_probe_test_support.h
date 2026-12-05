@@ -309,7 +309,11 @@ inline ProbeParams defaultParams() {
     params.backoff_max_ms = 4000;
     params.timeout_ms = 500;
     params.peer_budget = 4;
-    params.failure_threshold = 3;
+    // Single-fault isolation with no startup grace: the state-machine tests
+    // below drive one business fault and expect an immediate isolation. The
+    // consecutive-evidence gate and the grace window have their own tests.
+    params.failure_threshold = 1;
+    params.business_fault_grace_ms = 0;
     params.jfc_mode = ProbeJfcMode::kDedicated;
     return params;
 }

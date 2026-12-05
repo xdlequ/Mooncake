@@ -1307,6 +1307,20 @@ Status validateSegmentOptions(const SegmentOptions& options) {
         return Status::InvalidArgument(
             "local-only segment access cannot include remote permissions");
     }
+    // Mirror urma_check_seg_cfg(): write requires read, atomic requires both.
+    // A write-only mask is accepted by urma_import_seg() but then fails every
+    // WRITE on the data path with URMA_CR_LOC_ACCESS_ERR.
+    if ((options.access & SEGMENT_ACCESS_WRITE) != 0 &&
+        (options.access & SEGMENT_ACCESS_READ) == 0) {
+        return Status::InvalidArgument(
+            "write segment access requires read access");
+    }
+    if ((options.access & SEGMENT_ACCESS_ATOMIC) != 0 &&
+        (options.access & (SEGMENT_ACCESS_READ | SEGMENT_ACCESS_WRITE)) !=
+            (SEGMENT_ACCESS_READ | SEGMENT_ACCESS_WRITE)) {
+        return Status::InvalidArgument(
+            "atomic segment access requires read and write access");
+    }
     return Status::OK();
 }
 

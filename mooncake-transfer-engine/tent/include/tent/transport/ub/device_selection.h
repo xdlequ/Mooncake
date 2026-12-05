@@ -150,6 +150,14 @@ inline std::vector<DeviceInfo> physicalDevices(
     return selected;
 }
 
+// Device kinds an RM runtime may run on. Pooled RM requires PHYSICAL only;
+// the unpooled RM runtime additionally accepts BONDING. VIRTUAL, AGGREGATE and
+// UNKNOWN are never RM-capable, so an unclassified device can never enter an
+// RM data path.
+inline bool isRmCapableDeviceKind(DeviceKind kind) {
+    return kind == DeviceKind::PHYSICAL || kind == DeviceKind::BONDING;
+}
+
 // Heuristic used only by the legacy selection mode. A resolved kind always
 // takes precedence, so physical-only never infers PHYSICAL from a device name.
 inline bool isBondingDeviceName(std::string_view name) {

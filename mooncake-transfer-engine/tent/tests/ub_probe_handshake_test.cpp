@@ -122,6 +122,32 @@ TEST(UbProbeHandshakeTest, ImportsAndCachesPeerProbeArea) {
     EXPECT_TRUE(adapter->shutdown().ok());
 }
 
+TEST(UbProbeHandshakeTest, PeerAreaIsImportedWithReadAndWriteAccess) {
+    auto adapter = std::make_shared<FakeUrmaAdapter>(fakeDevice());
+    ASSERT_TRUE(adapter->initialize().ok());
+    ContextPtr context;
+    ASSERT_TRUE(adapter->openContext(fakeDevice(), context).ok());
+
+    StubPeerSource source({makePeer(0, 42, 0)});
+    HandshakeProbePeerDirectory directory(adapter, {{0, context}}, &source);
+
+    std::vector<ProbeEdgeSupply> edges;
+    ASSERT_TRUE(directory.snapshotEdges(edges).ok());
+    ASSERT_EQ(edges.size(), 1U);
+
+    // The probe writes into the peer's area, and URMA requires read access
+    // together with write access: a write-only import is accepted by
+    // urma_import_seg() but then completes every probe WRITE with
+    // URMA_CR_LOC_ACCESS_ERR, which isolates the path forever.
+    const auto imported = adapter->importedAccesses();
+    ASSERT_EQ(imported.size(), 1U);
+    EXPECT_EQ(imported[0], SEGMENT_ACCESS_READ | SEGMENT_ACCESS_WRITE);
+
+    ASSERT_TRUE(directory.shutdown().ok());
+    EXPECT_TRUE(adapter->closeContext(context).ok());
+    EXPECT_TRUE(adapter->shutdown().ok());
+}
+
 TEST(UbProbeHandshakeTest, OneBadDescriptorDoesNotDropTheSnapshot) {
     auto adapter = std::make_shared<FakeUrmaAdapter>(fakeDevice());
     ASSERT_TRUE(adapter->initialize().ok());

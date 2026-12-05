@@ -46,9 +46,10 @@ namespace ub {
 // runtime_profile classification: the runtime form is derived from exactly two
 // orthogonal keys — trans_mode (rc|rm) and jetty_pool/enable. RC legacy is
 // the default (trans_mode=rc). RM must be requested explicitly
-// (trans_mode=rm, physical_only=true); with jetty_pool.enable=true it runs
-// the pooled data path, with jetty_pool.enable=false the unpooled RM data
-// path, which doubles as the escape channel from pooling. Every structural
+// (trans_mode=rm); with jetty_pool.enable=true it runs the pooled data path
+// and additionally requires physical_only=true, with jetty_pool.enable=false
+// it runs the unpooled RM data path, which doubles as the escape channel from
+// pooling and may run on bonding devices. Every structural
 // constraint is checked by the config gate before any native resource is
 // created; provider/capability gates still run at install time. The removed
 // runtime_profile key (rc_legacy/rm_legacy/rm_pool) is rejected fail-closed
@@ -631,6 +632,10 @@ struct UbParams {
         CHECK_STATUS(readPositive(
             config, "transports/ub/probe/failure_threshold",
             parsed.probe.failure_threshold, parsed.probe.failure_threshold));
+        CHECK_STATUS(readNonNegative(
+            config, "transports/ub/probe/business_fault_grace_ms",
+            parsed.probe.business_fault_grace_ms,
+            parsed.probe.business_fault_grace_ms));
         // stop_on_recovery and recover_success_threshold are fixed values in
         // W1: any other value is rejected instead of being silently ignored.
         CHECK_STATUS(readFixedBool(
@@ -1588,18 +1593,16 @@ inline Status resolveUbRuntimeMode(const UbParams& params,
         return Status::OK();
     }
 
-    // trans_mode == rm: physical-only selection is a hard RM requirement.
-    if (!params.physical_only) {
-        return reject(Status::InvalidArgument(
-            "trans_mode=rm requires physical_only=true"));
-    }
+    // trans_mode == rm: physical-only selection is a pooled RM requirement
+    // only. The unpooled RM runtime may run on bonding devices, so it does not
+    // require physical_only and does not require device_identities.
     if (!pool) {
         // Unpooled RM (escape channel from pooling). A well-formed
         // configuration passes the config gate; the provider/capability gates
-        // (trusted PHYSICAL identity, RM/RTP priority masks, bootstrap v2)
-        // run during install before any native resource is created and fail
-        // closed with NotImplemented or InvalidArgument; they never fall back
-        // to RC or bonding.
+        // (trusted PHYSICAL or BONDING identity, RM/RTP priority masks,
+        // bootstrap v2) run during install before any native resource is
+        // created and fail closed with NotImplemented or InvalidArgument;
+        // they never fall back to RC.
         mode = UbRuntimeMode::kRmUnPooled;
         VLOG(1) << "UB runtime selection accepted: mode=rm_unpooled "
                 << snapshot();
@@ -1612,6 +1615,14 @@ inline Status resolveUbRuntimeMode(const UbParams& params,
         return reject(Status::InvalidArgument(
             "trans_mode=rm with jetty_pool/enable=true is rejected while "
             "jetty_pool/force_disable=true"));
+    }
+    // Pooled RM shares one Jetty set across endpoint incarnations, so it only
+    // runs on non-bonding devices: physical_only=true is a hard requirement
+    // and is rejected here instead of failing later at install time.
+    if (!params.physical_only) {
+        return reject(Status::InvalidArgument(
+            "trans_mode=rm with jetty_pool/enable=true requires "
+            "physical_only=true"));
     }
     if (reuse) {
         return reject(Status::InvalidArgument(

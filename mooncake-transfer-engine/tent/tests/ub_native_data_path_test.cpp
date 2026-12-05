@@ -2088,6 +2088,7 @@ UbExpectedPeerIdentity expectedForRmPeer(const UbBootstrapDesc& desc) {
     expected.eid_index = desc.local_eid_index;
     expected.eid = desc.local_eid;
     expected.physical_device_identity = desc.rm->physical_device_identity;
+    expected.device_kind = desc.rm->device_kind;
     expected.transport_modes = desc.rm->transport_modes;
     return expected;
 }
@@ -2719,6 +2720,54 @@ TEST(UbRmLegacyTest, RmInstallWithOnlyBondingDeviceNamesItInFailure) {
         << "the failure must name the excluded device";
     EXPECT_EQ(adapter->createJettyCalls(), 0U)
         << "no Jetty may be created for a skipped device";
+}
+
+TEST(UbRmLegacyTest, BondingInstallWithoutBondpBuildFailsEarly) {
+    // A bonding device can only be opened by a build carrying BONDP bonding
+    // control. Without it RealUrmaAdapter::openContext() fails closed, but
+    // only after native context creation, so install must reject the selection
+    // up front and name the rebuild flag.
+    if (ub::kBuildHasBondp) {
+        GTEST_SKIP() << "this build carries BONDP bonding control";
+    }
+    auto device = rmCapableDevice();
+    device.kind = DeviceKind::BONDING;
+    auto adapter = std::make_shared<FakeUrmaAdapter>(device);
+    auto topology = fakeTopology();
+    auto control = std::make_shared<ControlService>("p2p", "", nullptr);
+    uint16_t port = 0;
+    ASSERT_TRUE(control->start(port).ok());
+    const std::string segment_name =
+        "127.0.0.1:" + std::to_string(static_cast<unsigned>(port));
+
+    auto config = std::make_shared<Config>();
+    config->set("transports/ub/enable", true);
+    config->set("transports/ub/trans_mode", "rm");
+    // Unpooled RM with legacy selection: the bonding device is preferred and
+    // would otherwise reach openContext().
+    config->set("transports/ub/physical_only", false);
+    config->set(
+        "transports/ub/device_identities",
+        nlohmann::json::array(
+            {{{"native_device_name", device.native_device_name},
+              {"native_device_path", device.native_device_path},
+              {"eid_index", device.eid_index},
+              {"eid", device.eid},
+              {"kind", "bonding"},
+              {"transport_modes", device.capabilities.transport_modes}}}));
+
+    UbTransport transport(adapter);
+    std::string mutable_segment_name = segment_name;
+    const auto status =
+        transport.install(mutable_segment_name, control, topology, config);
+    EXPECT_TRUE(status.IsNotImplemented()) << status.ToString();
+    EXPECT_NE(status.ToString().find("TENT_UB_BONDP"), std::string::npos)
+        << "the failure must name the rebuild flag";
+    EXPECT_NE(status.ToString().find(device.native_device_name),
+              std::string::npos)
+        << "the failure must name the selected bonding device";
+    EXPECT_EQ(adapter->createJettyCalls(), 0U)
+        << "the build gate must run before Jetty creation";
 }
 
 TEST(UbRmLegacyTest, TransportRunsSelfReadWriteWithExplicitRmTargets) {

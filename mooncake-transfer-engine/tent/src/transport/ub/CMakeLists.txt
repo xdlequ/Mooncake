@@ -22,7 +22,10 @@ if(USE_UB)
     endif()
     target_include_directories(tent_xport_ub
                                PRIVATE ${TENT_UB_BONDP_INCLUDE_DIR})
-    target_compile_definitions(tent_xport_ub PRIVATE TENT_UB_HAS_BONDP=1)
+    # PUBLIC so ub::kBuildHasBondp is correct in the library and in the tests
+    # that link it. Only urma_adapter.cpp includes urma_ubagg.h, and it does so
+    # under TENT_HAS_REAL_URMA, so the header stays PRIVATE.
+    target_compile_definitions(tent_xport_ub PUBLIC TENT_UB_HAS_BONDP=1)
   endif()
   # TENT_HAS_REAL_URMA is only defined when the real liburma is found, so the
   # RealUrmaAdapter class is normally never parsed and a broken edit can hide

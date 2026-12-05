@@ -86,6 +86,21 @@ inline std::string_view deviceKindSourceName(DeviceKindSource source) {
     return "none";
 }
 
+// True when this build carries BONDP bonding control (TENT_UB_BONDP=ON, which
+// requires liburma and urma_ubagg.h). Opening a bonding URMA device needs it:
+// RealUrmaAdapter::openContext() must set the bonding mode through
+// urma_user_ctl(SET_BONDING_MODE) and otherwise fails closed with
+// NotImplemented. Install rejects a selected bonding device up front when this
+// is false, so the operator sees the rebuild flag instead of a late provider
+// error. The macro is PUBLIC on the UB target so this constant is correct in
+// the library and in its tests alike.
+inline constexpr bool kBuildHasBondp =
+#if defined(TENT_UB_HAS_BONDP) && TENT_UB_HAS_BONDP
+    true;
+#else
+    false;
+#endif
+
 // Adapter-neutral constants mirroring the public UMDK ABI. Native builds
 // static_assert these values against the UMDK headers.
 inline constexpr uint16_t kUrmaTransportModeRm = 0x1;

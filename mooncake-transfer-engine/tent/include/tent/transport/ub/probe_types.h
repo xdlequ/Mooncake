@@ -365,7 +365,13 @@ struct ProbeParams {
     // W1 single-slot behavior; a deployment may raise it up to the number of
     // declared paths on a port (each path is still single-flight).
     uint32_t max_inflight_per_port{1};
+    // Consecutive business path-fault evidence required on one path before it
+    // is isolated, and the startup window after the graph is installed during
+    // which business evidence never isolates (endpoint/lane convergence). Both
+    // exist because a single startup transient used to become a permanent
+    // isolation with no recovery path. 0 disables the grace window.
     uint32_t failure_threshold{3};
+    uint64_t business_fault_grace_ms{3000};
     // F8: consecutive retryable post rejections after which the verification
     // obligation is abandoned explicitly (and counted) instead of silently
     // dropped.
@@ -421,6 +427,9 @@ struct ProbeParams {
     }
     [[nodiscard]] uint64_t testIntervalNs() const {
         return test_interval_ms * kNsPerMs;
+    }
+    [[nodiscard]] uint64_t businessFaultGraceNs() const {
+        return business_fault_grace_ms * kNsPerMs;
     }
     [[nodiscard]] uint64_t handshakeRefreshNs() const {
         return handshake.refresh_interval_ms * kNsPerMs;
@@ -570,6 +579,12 @@ struct ProbeStats {
     uint64_t business_lane_error{0};
     uint64_t business_unknown_error{0};
     uint64_t business_error_while_disabled{0};
+    // Business path-fault evidence dropped before it could isolate: inside the
+    // startup grace window, below the consecutive-failure threshold, or
+    // provably older than the edge's published endpoint generation.
+    uint64_t business_fault_in_grace{0};
+    uint64_t business_fault_below_threshold{0};
+    uint64_t business_evidence_stale{0};
     uint64_t probe_event_duplicate{0};
     uint64_t probe_event_stale_epoch{0};
 

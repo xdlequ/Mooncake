@@ -5,6 +5,7 @@
 #include "tent/transport/ub/target_registry.h"
 
 #include "tent/transport/ub/bootstrap.h"
+#include "tent/transport/ub/device_selection.h"
 
 #include "jetty_pool.h"
 
@@ -594,10 +595,11 @@ Status UbEndpoint::bindRm(const UbBootstrapDesc& peer,
     auto valid_status = validateUbBootstrap(peer);
     if (!valid_status.ok()) return failLocked(std::move(valid_status));
     const UbRmBootstrapDesc& rm = *peer.rm;
-    if (rm.transport_mode != "RM" || rm.device_kind != "PHYSICAL") {
+    if (rm.transport_mode != "RM" || rm.device_kind != expected.device_kind) {
         return failLocked(Status::InvalidArgument(
-            "RM bootstrap must declare transport_mode=RM and "
-            "device_kind=PHYSICAL" LOC_MARK));
+            "RM bootstrap must declare transport_mode=RM and the trusted "
+            "device_kind " +
+            expected.device_kind + LOC_MARK));
     }
     // Identity gate: every peer-asserted identity field must match the
     // trusted metadata the transport derived (registered segment name, the
@@ -779,10 +781,10 @@ Status UbEndpoint::makeBootstrapDescV2(const std::string& segment_name,
     }
 
     const auto& device = context_->deviceInfo();
-    if (device.kind != DeviceKind::PHYSICAL) {
+    if (!isRmCapableDeviceKind(device.kind)) {
         return Status::InvalidArgument(
-            "RM bootstrap may only be produced by a trusted physical "
-            "device" LOC_MARK);
+            "RM bootstrap may only be produced by a trusted physical or "
+            "bonding device" LOC_MARK);
     }
     const std::string local_identity =
         makePhysicalDeviceIdentity(device.native_device_path, device.eid);
@@ -803,7 +805,7 @@ Status UbEndpoint::makeBootstrapDescV2(const std::string& segment_name,
 
     UbRmBootstrapDesc rm;
     rm.transport_mode = "RM";
-    rm.device_kind = "PHYSICAL";
+    rm.device_kind = rmBootstrapDeviceKindName(device.kind);
     rm.physical_device_identity = local_identity;
     rm.node_incarnation = node_incarnation;
     rm.context_incarnation = context_->incarnation();

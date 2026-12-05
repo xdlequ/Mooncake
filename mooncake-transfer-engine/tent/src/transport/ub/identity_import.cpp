@@ -167,7 +167,8 @@ Status decodeUbDeviceMetadata(const std::string& attrs_json, DeviceInfo& out) {
 
 Status collectLocalDeviceIdentities(const std::vector<DeviceInfo>& discovered,
                                     std::vector<DeviceIdentity>& out,
-                                    uint32_t eids_per_device) {
+                                    uint32_t eids_per_device,
+                                    bool physical_only) {
     out.clear();
     if (eids_per_device == 0) {
         return Status::InvalidArgument(
@@ -186,12 +187,12 @@ Status collectLocalDeviceIdentities(const std::vector<DeviceInfo>& discovered,
         }
         // physical-only RM installs must not import bonding/aggregated
         // virtual devices; injecting them as physical identities
-        // pollutes physical-only device selection.
+        // pollutes physical-only device selection. The unpooled RM runtime
+        // accepts bonding devices, so it imports them stamped BONDING.
         if (isBondingDevice(device)) {
-            continue;
-        }
-        if (device.kind_source != DeviceKindSource::NONE &&
-            device.kind != DeviceKind::PHYSICAL) {
+            if (physical_only) continue;
+        } else if (device.kind_source != DeviceKindSource::NONE &&
+                   device.kind != DeviceKind::PHYSICAL) {
             continue;
         }
         // Indexes 1-33 are excluded before applying the per-device limit.
@@ -229,7 +230,8 @@ Status collectLocalDeviceIdentities(const std::vector<DeviceInfo>& discovered,
         identity.transport_modes = device.capabilities.transport_modes;
         // The RM capability gate still verifies each selected device before
         // native allocation; device_filter remains available for exclusions.
-        identity.kind = DeviceKind::PHYSICAL;
+        identity.kind = isBondingDevice(device) ? DeviceKind::BONDING
+                                                : DeviceKind::PHYSICAL;
         CHECK_STATUS(validateDeviceIdentityRecord(identity));
         out.push_back(std::move(identity));
         ++selected_on_device;
@@ -261,7 +263,8 @@ nlohmann::json deviceIdentitiesToJson(
 
 Status anchorPeerIdentityFromSegment(const SegmentDesc& segment,
                                      Topology::NicID remote_topology_id,
-                                     UbExpectedPeerIdentity& out) {
+                                     UbExpectedPeerIdentity& out,
+                                     bool require_physical) {
     const auto& memory = segment.getMemory();
     const auto* nic = memory.topology.getNicEntry(remote_topology_id);
     if (!nic) {
@@ -307,10 +310,14 @@ Status anchorPeerIdentityFromSegment(const SegmentDesc& segment,
             "Remote segment '" + segment.name + "' device '" + nic->name +
             "' is marked inactive in its published metadata" LOC_MARK);
     }
-    if (meta.kind != DeviceKind::PHYSICAL) {
+    if (require_physical ? meta.kind != DeviceKind::PHYSICAL
+                         : !isRmCapableDeviceKind(meta.kind)) {
         return Status::NotImplemented(
-            "RM import requires a trusted PHYSICAL peer device; remote "
-            "segment '" +
+            std::string(require_physical
+                            ? "RM import requires a trusted PHYSICAL peer "
+                              "device; remote segment '"
+                            : "RM import requires a trusted PHYSICAL or "
+                              "BONDING peer device; remote segment '") +
             segment.name + "' device '" + nic->name + "' is published as " +
             std::string(deviceKindName(meta.kind)) + LOC_MARK);
     }
@@ -334,6 +341,7 @@ Status anchorPeerIdentityFromSegment(const SegmentDesc& segment,
     expected.segment_name = segment.name;
     expected.local_nic_path = MakeNicPath(segment.name, nic->name);
     expected.native_device_name = meta.native_device_name;
+    expected.device_kind = rmBootstrapDeviceKindName(meta.kind);
     expected.device_id = remote_topology_id;
     expected.eid_index = static_cast<int>(meta.eid_index);
     expected.eid = meta.eid;

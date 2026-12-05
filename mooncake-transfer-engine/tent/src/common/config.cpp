@@ -238,7 +238,7 @@ Status ConfigHelper::loadFromEnv(Config& config) {
     // UB transport mode override for benchmarks: MC_URMA_TRANS_MODE
     // (case-insensitive). Accepted values:
     //   rc -> trans_mode=rc;
-    //   rm -> trans_mode=rm, physical_only=true; the jetty_pool/probe keys
+    //   rm -> trans_mode=rm; the jetty_pool/probe/physical_only keys
     //        already chosen by the JSON config keep their values, so a
     //        pooled RM config stays pooled and an unpooled one does not.
     // The historical rm_pool/rm_legacy spellings were removed together with
@@ -248,7 +248,9 @@ Status ConfigHelper::loadFromEnv(Config& config) {
     // the env var takes precedence over the trans_mode hardcoded in the JSON
     // config; an unset or empty env keeps the JSON value. Invalid values fail
     // fast here with a clear error instead of surfacing later as a confusing
-    // runtime-mode rejection deep inside install(). RM is physical-only; when
+    // runtime-mode rejection deep inside install(). physical_only is required
+    // only by the pooled RM runtime (the config gate rejects pooled RM without
+    // it); the unpooled RM runtime may run on bonding devices. When
     // MC_TENT_CONF provides no device_identities, the UB transport
     // auto-imports them from provider discovery at install time (explicit
     // configuration still wins).
@@ -276,7 +278,6 @@ Status ConfigHelper::loadFromEnv(Config& config) {
                 config.setFromString("transports/ub/trans_mode", "rc");
             } else {
                 config.setFromString("transports/ub/trans_mode", "rm");
-                config.set("transports/ub/physical_only", true);
             }
         }
     }

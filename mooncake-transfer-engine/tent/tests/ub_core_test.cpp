@@ -363,19 +363,17 @@ TEST(UbParamsTest, RuntimeMatrixRejectsInconsistentOrUnsupportedModes) {
     EXPECT_TRUE(evaluate(UbTransportMode::kRc, false, true, false).ok());
     EXPECT_TRUE(evaluate(UbTransportMode::kRc, false, false, false).ok());
 
-    // RM without physical-only selection is rejected, pooled or not.
-    EXPECT_TRUE(evaluate(UbTransportMode::kRm, false, false, false)
-                    .IsInvalidArgument());
-    EXPECT_TRUE(evaluate(UbTransportMode::kRm, true, false, false)
-                    .IsInvalidArgument());
-    // A well-formed unpooled RM configuration passes the config gate; the
-    // provider/capability gates run during install and fail closed there.
+    // Unpooled RM does not require physical-only selection: it may run on
+    // bonding devices, so both spellings pass the config gate.
+    EXPECT_TRUE(evaluate(UbTransportMode::kRm, false, false, false).ok());
     EXPECT_TRUE(evaluate(UbTransportMode::kRm, false, false, true).ok());
     // Probing stays independent of the RM form as well.
     EXPECT_TRUE(evaluate(UbTransportMode::kRm, false, true, true).ok());
 
     // Pooled RM is physical-only: no bonding device may be selected.
     EXPECT_TRUE(evaluate(UbTransportMode::kRm, true, true, false)
+                    .IsInvalidArgument());
+    EXPECT_TRUE(evaluate(UbTransportMode::kRm, true, false, false)
                     .IsInvalidArgument());
     // Pooling does not require probing to be enabled (M-3): the pooled data
     // path only needs the pool switch and the RM transport.
@@ -388,8 +386,13 @@ TEST(UbParamsTest, RuntimeMatrixRejectsInconsistentOrUnsupportedModes) {
 TEST(UbParamsTest, UnpooledRmResolvesToRmUnPooledRuntimeMode) {
     UbParams params;
     params.trans_mode = UbTransportMode::kRm;
-    params.physical_only = true;
     UbRuntimeMode resolved = UbRuntimeMode::kRcLegacy;
+    ASSERT_TRUE(resolveUbRuntimeMode(params, resolved).ok());
+    EXPECT_EQ(resolved, UbRuntimeMode::kRmUnPooled);
+
+    // physical_only stays legal for the unpooled RM runtime and only narrows
+    // device selection to non-bonding devices.
+    params.physical_only = true;
     ASSERT_TRUE(resolveUbRuntimeMode(params, resolved).ok());
     EXPECT_EQ(resolved, UbRuntimeMode::kRmUnPooled);
 }
@@ -577,6 +580,40 @@ UbBootstrapDesc makeValidRmBootstrap() {
     rm.probe_target_map = {{"local-P0", {"P0"}}};
     desc.rm = std::move(rm);
     return desc;
+}
+
+TEST(UbBootstrapTest, AcceptsBondingDeviceKindForUnpooledRm) {
+    // The unpooled RM runtime may run on bonding devices, so the v2 wire
+    // contract accepts BONDING next to PHYSICAL and still rejects everything
+    // else fail-closed.
+    auto bonding = makeValidRmBootstrap();
+    bonding.rm->device_kind = "BONDING";
+    EXPECT_TRUE(validateUbBootstrap(bonding).ok());
+
+    for (const char* rejected : {"VIRTUAL", "AGGREGATE", "UNKNOWN", "",
+                                 "physical"}) {
+        auto desc = makeValidRmBootstrap();
+        desc.rm->device_kind = rejected;
+        EXPECT_TRUE(validateUbBootstrap(desc).IsInvalidArgument()) << rejected;
+    }
+
+    // The self-asserted kind must still match the trusted metadata anchor.
+    UbExpectedPeerIdentity expected;
+    expected.segment_name = bonding.segment_name;
+    expected.local_nic_path = bonding.local_nic_path;
+    expected.physical_device_identity = bonding.rm->physical_device_identity;
+    expected.native_device_name = bonding.local_device_name;
+    expected.device_kind = "BONDING";
+    expected.device_id = bonding.local_device_id;
+    expected.eid_index = bonding.local_eid_index;
+    expected.eid = bonding.local_eid;
+    expected.transport_modes = bonding.rm->transport_modes;
+    EXPECT_TRUE(validateUbBootstrapV2PeerIdentity(bonding, expected).ok());
+
+    auto mismatched = expected;
+    mismatched.device_kind = "PHYSICAL";
+    EXPECT_TRUE(validateUbBootstrapV2PeerIdentity(bonding, mismatched)
+                    .IsInvalidArgument());
 }
 
 TEST(UbBootstrapTest, GatesVersionAndModeWithoutClaimingRmRuntimeSupport) {
@@ -797,6 +834,7 @@ TEST(UbBootstrapTest, CrossChecksPeerIdentityAgainstTrustedMetadata) {
     expected.segment_name = desc.segment_name;
     expected.local_nic_path = desc.local_nic_path;
     expected.physical_device_identity = desc.rm->physical_device_identity;
+    expected.device_kind = desc.rm->device_kind;
     expected.native_device_name = desc.local_device_name;
     expected.device_id = desc.local_device_id;
     expected.eid_index = desc.local_eid_index;

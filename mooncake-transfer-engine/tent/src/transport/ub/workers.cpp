@@ -208,6 +208,7 @@ UbWorkers::UbWorkers(std::shared_ptr<UrmaAdapter> adapter,
       probe_topology_(probe_topology),
       param_error_edges_(
           params_.probe.adjacency_policy.param_error_invalidate_threshold),
+      local_access_error_edges_(params_.probe.failure_threshold),
       tombstones_(std::move(tombstones)),
       control_executor_(std::move(control_executor)),
       path_registry_(std::move(path_registry)),
@@ -3719,6 +3720,17 @@ void UbWorkers::onFault(CompletionRecord& record, FaultKind kind) {
     if (business == nullptr) return;
     const uint64_t now = steadyNowNs();
     const auto report_error = [&](BusinessErrorKind kind) {
+        const ProbePathKey evidence_key =
+            business->probe_key.valid()
+                ? business->probe_key
+                : ProbePathKey{business->path.local_topology_id,
+                               business->path.remote_segment_id,
+                               business->path.remote_device_id};
+        // Evidence of any other class breaks the local-access-error streak, so
+        // only truly consecutive local access errors reach the threshold.
+        if (record.terminal.outcome != CompletionOutcome::kLocalAccessError) {
+            local_access_error_edges_.noteSuccess(evidence_key);
+        }
         if (business->probe_key.valid()) {
             if (kind == BusinessErrorKind::kParamError) {
                 if (param_error_edges_.noteError(business->probe_key)) {
@@ -3810,7 +3822,7 @@ void UbWorkers::onFault(CompletionRecord& record, FaultKind kind) {
             category = "length_mismatch";
             break;
         case CompletionOutcome::kLocalAccessError:
-            category = "path_fault";
+            category = "local_access_error";
             break;
         case CompletionOutcome::kLocalDeviceError:
             category = "context_failure";
@@ -3868,17 +3880,28 @@ void UbWorkers::onFault(CompletionRecord& record, FaultKind kind) {
             rail_monitor_->recordError(business->path, now);
             if (endpoint_retirer_) endpoint_retirer_(business->endpoint);
             return;
-        case CompletionOutcome::kLocalAccessError:
-            // A link-down can surface as a local access error. Treat it like a
-            // remote path fault: isolate the path and let the slice retry on
-            // another one. A genuine token/permission error exhausts the
-            // bounded retry budget instead of failing on the first attempt.
-            if (probe_manager_ != nullptr) {
+        case CompletionOutcome::kLocalAccessError: {
+            // A link-down can surface as a local access error, but so can a
+            // local token/permission problem, and URMA does not distinguish
+            // the two. Only ProbeParams::failure_threshold consecutive errors
+            // on the same path become path-fault evidence; a genuine
+            // token/permission error therefore never isolates a path on its
+            // first occurrence, while a real link-down reaches the threshold
+            // within a few completions.
+            const ProbePathKey key =
+                business->probe_key.valid()
+                    ? business->probe_key
+                    : ProbePathKey{business->path.local_topology_id,
+                                   business->path.remote_segment_id,
+                                   business->path.remote_device_id};
+            if (probe_manager_ != nullptr &&
+                local_access_error_edges_.noteError(key)) {
                 report_error(BusinessErrorKind::kPathFault);
             }
             rail_monitor_->recordError(business->path, now);
             if (endpoint_retirer_) endpoint_retirer_(business->endpoint);
             return;
+        }
         case CompletionOutcome::kMemoryError:
             if (probe_manager_ != nullptr) {
                 report_error(BusinessErrorKind::kParamError);
@@ -4432,6 +4455,12 @@ void UbWorkers::recordSuccessEvidence(BusinessRecord& record) {
     if (record.probe_key.valid()) {
         param_error_edges_.noteSuccess(record.probe_key);
     }
+    local_access_error_edges_.noteSuccess(
+        record.probe_key.valid()
+            ? record.probe_key
+            : ProbePathKey{record.path.local_topology_id,
+                           record.path.remote_segment_id,
+                           record.path.remote_device_id});
     if (probe_manager_ != nullptr) {
         if (record.probe_key.valid()) {
             probe_manager_->onBusinessPathSuccess(record.probe_key, now);

@@ -374,11 +374,18 @@ Status StandaloneProbeResourceProvider::discoverLocked() {
         return Status::DeviceNotFound("no URMA device is available for probe");
     }
     std::vector<DeviceInfo> physical;
+    size_t bonding_skipped = 0;
     for (auto& device : devices) {
         if (!device.active) continue;
         // Bonding devices are always excluded: probe uses a physical port
-        // directly and never shares the bond provider's device.
-        if (isBondingDevice(device)) continue;
+        // directly and never shares the bond provider's device. On a bond
+        // device probe could only observe the aggregate, never a member link,
+        // and the probe resources it creates on the bond provider would gate
+        // off a business path that works.
+        if (isBondingDevice(device)) {
+            ++bonding_skipped;
+            continue;
+        }
         if (!matchesProbeFilter(device, params_.device_filter)) continue;
         // Empty filter or a native-only entry selects every active EID of the
         // matching device(s). A native:eidN / topology entry selects exactly
@@ -386,6 +393,12 @@ Status StandaloneProbeResourceProvider::discoverLocked() {
         physical.push_back(std::move(device));
     }
     if (physical.empty()) {
+        if (bonding_skipped > 0) {
+            return Status::DeviceNotFound(
+                "probe requires a non-bonding physical port, but only "
+                "bonding device(s) are available; disable "
+                "transports/ub/probe/enabled or expose a physical port" LOC_MARK);
+        }
         return Status::DeviceNotFound(
             "no non-bonding physical device matches probe/device_filter");
     }
@@ -586,6 +599,10 @@ Status StandaloneProbeResourceProvider::createPortLocked(PortState& port) {
 
     SegmentOptions segment_options;
     segment_options.access = SEGMENT_ACCESS_LOCAL_ONLY;
+    // The source page is never imported by the peer, so it must not carry the
+    // SegmentOptions default token; the lane-rebuild path already registers it
+    // with token 0 and both paths have to agree.
+    segment_options.token = 0;
     LocalSegmentPtr& segment = port.source_segment;
     LOG(INFO) << "UB probe: register source page va=0x" << std::hex
               << reinterpret_cast<uint64_t>(memory) << " len=0x" << page

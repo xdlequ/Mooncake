@@ -69,8 +69,8 @@ Status validateV2(const UbBootstrapDesc& desc) {
     if (rm.transport_mode != "RM") {
         return invalidBootstrap("transport_mode must be RM");
     }
-    if (rm.device_kind != "PHYSICAL") {
-        return invalidBootstrap("device_kind must be PHYSICAL");
+    if (rm.device_kind != "PHYSICAL" && rm.device_kind != "BONDING") {
+        return invalidBootstrap("device_kind must be PHYSICAL or BONDING");
     }
     if (desc.segment_name.empty() || desc.local_nic_path.empty() ||
         desc.peer_nic_path.empty() || desc.local_device_name.empty() ||
@@ -488,6 +488,7 @@ Status validateUbBootstrapV2PeerIdentity(
         desc.local_device_id != expected.device_id ||
         desc.local_eid_index != expected.eid_index ||
         desc.local_eid != expected.eid ||
+        rm.device_kind != expected.device_kind ||
         rm.physical_device_identity != expected.physical_device_identity ||
         rm.transport_modes != expected.transport_modes) {
         return Status::InvalidArgument(

@@ -50,5 +50,36 @@ TEST(UbParamErrorEdgeTrackerTest,
     EXPECT_FALSE(tracker.invalid(invalid));
 }
 
+TEST(UbConsecutiveErrorTrackerTest, ReportsOnlyAfterTheThreshold) {
+    ConsecutiveErrorTracker tracker(3);
+    const ProbePathKey key{0, static_cast<SegmentID>(kProbePeerIdBase), 1};
+    EXPECT_FALSE(tracker.noteError(key));
+    EXPECT_FALSE(tracker.noteError(key));
+    EXPECT_TRUE(tracker.noteError(key));
+    // The class never invalidates an edge: a sustained fault keeps reporting.
+    EXPECT_TRUE(tracker.noteError(key));
+}
+
+TEST(UbConsecutiveErrorTrackerTest, SuccessBreaksTheStreak) {
+    ConsecutiveErrorTracker tracker(3);
+    const ProbePathKey key{0, static_cast<SegmentID>(kProbePeerIdBase), 0};
+    EXPECT_FALSE(tracker.noteError(key));
+    EXPECT_FALSE(tracker.noteError(key));
+    tracker.noteSuccess(key);
+    EXPECT_FALSE(tracker.noteError(key));
+    EXPECT_FALSE(tracker.noteError(key));
+    EXPECT_TRUE(tracker.noteError(key));
+}
+
+TEST(UbConsecutiveErrorTrackerTest, ThresholdOneAndInvalidKeysAlwaysReport) {
+    ConsecutiveErrorTracker single(1);
+    const ProbePathKey key{0, static_cast<SegmentID>(kProbePeerIdBase), 0};
+    EXPECT_TRUE(single.noteError(key));
+
+    ConsecutiveErrorTracker tracker(3);
+    const ProbePathKey invalid{0, LOCAL_SEGMENT_ID, 0};
+    EXPECT_TRUE(tracker.noteError(invalid));
+}
+
 }  // namespace
 }  // namespace mooncake::tent::ub

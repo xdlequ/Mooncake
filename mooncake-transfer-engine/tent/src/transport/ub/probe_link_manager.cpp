@@ -226,6 +226,12 @@ Status ProbeLinkManager::initialize(const ProbeGraph& graph) {
 
     graph_epoch_ = graph.graph_epoch;
     last_applied_seq_ = 0;
+    // The graph is installed before the endpoints, lanes and the pool have
+    // converged, so business path-fault evidence inside this window is not
+    // trusted to isolate a path (see ProbeParams::business_fault_grace_ms).
+    const uint64_t grace_ns = params_.businessFaultGraceNs();
+    business_fault_grace_until_ns_ =
+        grace_ns == 0 ? 0 : normalizedNow(0) + grace_ns;
     initialized_ = true;
     return Status::OK();
 }
@@ -1519,6 +1525,10 @@ void ProbeLinkManager::onBusinessPathSuccessResolved(
         if (!version) return;
         PathRuntime* runtime = findPathLocked(*version);
         if (runtime == nullptr) return;
+        // Any business success on this path breaks the consecutive
+        // path-fault streak, so a path that keeps working is never isolated
+        // by scattered transients.
+        runtime->business_fault_streak = 0;
         if (runtime->health != LinkHealth::kEligibleUnverified) return;
         publishHealthyLocked(*version, *runtime, "business_success", effects);
         // Business eligibility did not change (both states are usable), so no
@@ -1585,6 +1595,25 @@ void ProbeLinkManager::onBusinessPathErrorResolved(const ProbePathKey& key,
         if (!version) return;
         PathRuntime* runtime = findPathLocked(*version);
         if (runtime == nullptr) return;
+        // Evidence from an endpoint generation older than the one this path
+        // version was published for belongs to a retired incarnation: it must
+        // not isolate the version that is in service now. Evidence without a
+        // generation claim, or newer than the anchor, keeps the L-7 fallback
+        // (the anchor lags, not the evidence) so a real fault is never lost.
+        const auto edge = edges_.find(*version);
+        if (edge != edges_.end() && endpoint_generation != 0) {
+            const uint64_t anchor = edge->second.endpoint_generation;
+            if (anchor != 0 && endpoint_generation < anchor) {
+                ++stats_.business_evidence_stale;
+                LOG_EVERY_N(WARNING, 100)
+                    << "UB probe business evidence is older than the path "
+                       "anchor: "
+                    << pathText(*version) << " anchor=" << anchor
+                    << " evidence=" << endpoint_generation
+                    << "; not isolating the current version";
+                return;
+            }
+        }
         if (runtime->health == LinkHealth::kIsolated) {
             // Idempotent: without business filtering in W1 the same isolated
             // path keeps failing; bumping its epoch would make every in-flight
@@ -1598,6 +1627,19 @@ void ProbeLinkManager::onBusinessPathErrorResolved(const ProbePathKey& key,
             ++stats_.business_error_while_disabled;
             return;
         }
+        if (business_fault_grace_until_ns_ != 0 &&
+            now < business_fault_grace_until_ns_) {
+            // Startup convergence: endpoints, lanes and the pool still produce
+            // transient faults. Counting them keeps the window observable
+            // without turning one transient into a permanent isolation.
+            ++stats_.business_fault_in_grace;
+            return;
+        }
+        if (++runtime->business_fault_streak < params_.failure_threshold) {
+            ++stats_.business_fault_below_threshold;
+            return;
+        }
+        runtime->business_fault_streak = 0;
         ++runtime->fault_epoch;
         setHealthLocked(*version, *runtime, LinkHealth::kIsolated,
                         "business_path_error", effects);

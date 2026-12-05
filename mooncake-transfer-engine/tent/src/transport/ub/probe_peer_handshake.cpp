@@ -146,8 +146,11 @@ Status HandshakeProbePeerDirectory::snapshotEdges(
         }
 
         SegmentOptions options;
-        // We only write the peer's probe area.
-        options.access = SEGMENT_ACCESS_WRITE;
+        // We only write the peer's probe area, but URMA requires read access
+        // together with write access: urma_check_seg_cfg() rejects a
+        // write-only mask, and an imported segment that lacks read access
+        // completes every WRITE with URMA_CR_LOC_ACCESS_ERR.
+        options.access = SEGMENT_ACCESS_READ | SEGMENT_ACCESS_WRITE;
         options.token = descriptor.area_token != 0 ? descriptor.area_token
                                                    : kDefaultProbeAreaToken;
         RemoteSegmentPtr segment;

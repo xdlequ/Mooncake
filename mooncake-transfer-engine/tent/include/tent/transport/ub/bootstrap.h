@@ -58,6 +58,10 @@ struct UbExpectedPeerIdentity {
     std::string local_nic_path;
     std::string physical_device_identity;
     std::string native_device_name;
+    // Canonical v2 wire spelling of the peer's trusted device kind. The
+    // unpooled RM runtime accepts PHYSICAL and BONDING; pooled RM anchors
+    // PHYSICAL only.
+    std::string device_kind;
     int device_id = -1;
     int eid_index = -1;
     std::string eid;
@@ -86,6 +90,13 @@ struct UbExpectedPooledPeerIdentity {
 // from a peer's self-asserted fields.
 std::string makePhysicalDeviceIdentity(std::string_view native_device_path,
                                        std::string_view eid);
+
+// Canonical uppercase `device_kind` spelling of the bootstrap v2/v3 wire for
+// an RM-capable device kind. The unpooled RM runtime publishes PHYSICAL or
+// BONDING; pooled RM (v3) only ever publishes PHYSICAL.
+inline const char* rmBootstrapDeviceKindName(DeviceKind kind) {
+    return kind == DeviceKind::BONDING ? "BONDING" : "PHYSICAL";
+}
 
 // Validates the strict v2 wire contract. V1 retains its legacy optional-field
 // behavior and is validated by the existing RC endpoint path.

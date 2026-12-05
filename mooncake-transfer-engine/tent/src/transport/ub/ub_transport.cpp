@@ -284,7 +284,8 @@ struct UbTransport::Impl {
 
     // Automatically collects local device identities from the provider and
     // injects them into transports/ub/device_identities when the config
-    // requests physical-only selection (the RM family gate) without explicit
+    // requests physical-only selection or the RM runtime (both RM runtime
+    // forms need a trusted device classification) without explicit
     // identities. Explicit configuration always wins; RC installs and
     // disabled transports are never touched. On success the discovery
     // snapshot is cached so install verifies the injected records against
@@ -298,7 +299,15 @@ struct UbTransport::Impl {
         if (!config.get("transports/ub/enable", false)) {
             return Status::OK();
         }
-        if (!config.get("transports/ub/physical_only", false)) {
+        const bool physical_only =
+            config.get("transports/ub/physical_only", false);
+        ub::UbTransportMode trans_mode = ub::UbTransportMode::kRc;
+        const auto trans_mode_value =
+            config.get<std::string>("transports/ub/trans_mode", "rc");
+        if (!ub::parseUbTransportMode(trans_mode_value, trans_mode)) {
+            return Status::OK();
+        }
+        if (!physical_only && trans_mode != ub::UbTransportMode::kRm) {
             return Status::OK();
         }
 
@@ -316,7 +325,8 @@ struct UbTransport::Impl {
 
         std::vector<ub::DeviceIdentity> identities;
         status = ub::collectLocalDeviceIdentities(discovered, identities,
-                                                  eids_per_device);
+                                                  eids_per_device,
+                                                  physical_only);
         if (!status.ok()) return status;
 
         config.set("transports/ub/device_identities",
@@ -558,13 +568,42 @@ struct UbTransport::Impl {
             }
         }
 
+        // Build-capability gate for bonding devices (D-22). Opening a bonding
+        // URMA device requires setting the bonding mode through
+        // urma_user_ctl(SET_BONDING_MODE), which only a TENT_UB_BONDP=ON build
+        // can do; without it RealUrmaAdapter::openContext() fails closed with
+        // NotImplemented, but only after urma_create_context() already ran.
+        // Reject the selection here instead, before any native resource
+        // exists, and name the rebuild flag. Applies to every runtime form:
+        // RC legacy and unpooled RM both select bonding devices when
+        // physical_only is off, and pooled RM never reaches here because it
+        // requires physical-only selection.
+        if (!ub::kBuildHasBondp) {
+            for (const auto& [name, device] : by_topology_name) {
+                if (preferred_topology_names.find(device.topology_name) ==
+                    preferred_topology_names.end()) {
+                    continue;
+                }
+                if (!filterAllows(params.device_filter, device)) continue;
+                if (!ub::isBondingDevice(device)) continue;
+                return failInstall(Status::NotImplemented(
+                    "bonding device " + device.native_device_name +
+                    " is selected, but this build has no BONDP bonding "
+                    "control; rebuild with -DTENT_UB_BONDP=ON (requires "
+                    "liburma and urma_ubagg.h) or select a physical device" LOC_MARK));
+            }
+        }
+
         // RM capability gate (unpooled and pooled): every selectable device
-        // must be a trusted PHYSICAL device whose provider capabilities pass
-        // the LocalSendProfile derivation (RM transport mode, RM/CTP support,
-        // priority bind mask). The gate runs before any native resource
-        // (context, JFC, Jetty) is created and fails closed; there is never a
-        // silent fallback to RC or bonding.
+        // must carry a trusted device classification accepted by the runtime
+        // form and its provider capabilities must pass the LocalSendProfile
+        // derivation (RM transport mode, RM/CTP support, priority bind mask).
+        // Pooled RM requires PHYSICAL only; unpooled RM also accepts BONDING.
+        // The gate runs before any native resource (context, JFC, Jetty) is
+        // created and fails closed; there is never a silent fallback to RC.
         const bool rm_runtime = runtime_mode != ub::UbRuntimeMode::kRcLegacy;
+        const bool pooled_runtime =
+            runtime_mode == ub::UbRuntimeMode::kRmPooled;
         // Per-Context LocalSendProfile keyed by topology_name (C01 / G-03).
         // Each selectable device keeps its own priority/bind mask; iterating
         // the unordered_map must never collapse them into a last-value scalar
@@ -579,12 +618,29 @@ struct UbTransport::Impl {
                     continue;
                 }
                 if (!filterAllows(params.device_filter, device)) continue;
-                if (device.kind != ub::DeviceKind::PHYSICAL) {
-                    return failInstall(Status::NotImplemented(
-                        "RM runtime requires trusted PHYSICAL devices; "
-                        "device " +
-                        device.native_device_name +
-                        " is not physical" LOC_MARK));
+                const bool kind_allowed =
+                    pooled_runtime
+                        ? device.kind == ub::DeviceKind::PHYSICAL
+                        : ub::isRmCapableDeviceKind(device.kind);
+                if (!kind_allowed) {
+                    // A declared probe port is an explicit operator
+                    // statement, so an unusable classification fails the
+                    // install instead of silently dropping the port. In
+                    // automatic selection the device is simply not selected,
+                    // exactly like the physical-only filter does.
+                    if (pooled_runtime || probe_topology->declared()) {
+                        return failInstall(Status::NotImplemented(
+                            std::string(pooled_runtime
+                                            ? "pooled RM runtime requires "
+                                              "trusted PHYSICAL devices; "
+                                            : "unpooled RM runtime requires "
+                                              "trusted PHYSICAL or BONDING "
+                                              "devices; ") +
+                            "device " + device.native_device_name +
+                            " is not classified as such" LOC_MARK));
+                    }
+                    preferred_topology_names.erase(device.topology_name);
+                    continue;
                 }
                 ub::LocalSendProfile profile;
                 const auto profile_status = ub::buildLocalSendProfile(
@@ -1991,7 +2047,8 @@ struct UbTransport::Impl {
                 ub::UbExpectedPeerIdentity expected;
                 status = ub::anchorPeerIdentityFromSegment(
                     *request.remote_segment, request.remote_topology_id,
-                    expected);
+                    expected,
+                    runtime_mode == ub::UbRuntimeMode::kRmPooled);
                 if (status.ok()) {
                     status = endpoint->bindRm(response, expected);
                 }
@@ -2260,7 +2317,8 @@ struct UbTransport::Impl {
         ub::UbExpectedPeerIdentity expected;
         if (anchor_status.ok()) {
             anchor_status = ub::anchorPeerIdentityFromSegment(
-                *requester_segment, request.local_device_id, expected);
+                *requester_segment, request.local_device_id, expected,
+                runtime_mode == ub::UbRuntimeMode::kRmPooled);
         }
         if (!anchor_status.ok()) {
             response = UbBootstrapDesc{};

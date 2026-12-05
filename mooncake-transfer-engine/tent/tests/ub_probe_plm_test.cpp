@@ -251,6 +251,102 @@ TEST(UbProbeLinkManagerTest, HealthyPathFaultIsolatesWithNewEpoch) {
     EXPECT_EQ(plm.campaignView().size(), 1U);
 }
 
+TEST(UbProbeLinkManagerTest, BusinessFaultNeedsConsecutiveEvidence) {
+    TestClock clock;
+    auto params = defaultParams();
+    params.failure_threshold = 3;
+    ProbeLinkManager plm(params, clock.clock());
+    auto graph = makeGraph({makePortSupply(0, 1)}, {makeEdgeSupply(0, 10, 0)});
+    ASSERT_TRUE(plm.initialize(graph).ok());
+    const PathVersion version{ProbePathKey{0, 10, 0}, 1, 1};
+
+    plm.onBusinessPathError(makeEvidence(0, 10, 0),
+                            BusinessErrorKind::kPathFault, clock.now());
+    plm.onBusinessPathError(makeEvidence(0, 10, 0),
+                            BusinessErrorKind::kPathFault, clock.now());
+    EXPECT_EQ(healthOf(plm, version).health, LinkHealth::kEligibleUnverified);
+    EXPECT_EQ(plm.stats().business_fault_below_threshold, 2U);
+    EXPECT_TRUE(plm.campaignView().empty());
+
+    plm.onBusinessPathError(makeEvidence(0, 10, 0),
+                            BusinessErrorKind::kPathFault, clock.now());
+    EXPECT_EQ(healthOf(plm, version).health, LinkHealth::kIsolated);
+    EXPECT_EQ(healthOf(plm, version).fault_epoch, 1U);
+    EXPECT_EQ(plm.stats().business_fault_below_threshold, 2U);
+}
+
+TEST(UbProbeLinkManagerTest, BusinessSuccessBreaksTheFaultStreak) {
+    TestClock clock;
+    auto params = defaultParams();
+    params.failure_threshold = 3;
+    ProbeLinkManager plm(params, clock.clock());
+    auto graph = makeGraph({makePortSupply(0, 1)}, {makeEdgeSupply(0, 10, 0)});
+    ASSERT_TRUE(plm.initialize(graph).ok());
+    const PathVersion version{ProbePathKey{0, 10, 0}, 1, 1};
+
+    plm.onBusinessPathError(makeEvidence(0, 10, 0),
+                            BusinessErrorKind::kPathFault, clock.now());
+    plm.onBusinessPathError(makeEvidence(0, 10, 0),
+                            BusinessErrorKind::kPathFault, clock.now());
+    plm.onBusinessPathSuccess(makeEvidence(0, 10, 0), clock.now());
+    plm.onBusinessPathError(makeEvidence(0, 10, 0),
+                            BusinessErrorKind::kPathFault, clock.now());
+    plm.onBusinessPathError(makeEvidence(0, 10, 0),
+                            BusinessErrorKind::kPathFault, clock.now());
+    EXPECT_EQ(healthOf(plm, version).health, LinkHealth::kHealthy);
+    EXPECT_EQ(plm.stats().business_fault_below_threshold, 4U);
+    EXPECT_TRUE(plm.campaignView().empty());
+}
+
+TEST(UbProbeLinkManagerTest, StartupGraceWindowAbsorbsBusinessFaults) {
+    TestClock clock;
+    auto params = defaultParams();
+    params.business_fault_grace_ms = 1000;
+    ProbeLinkManager plm(params, clock.clock());
+    auto graph = makeGraph({makePortSupply(0, 1)}, {makeEdgeSupply(0, 10, 0)});
+    ASSERT_TRUE(plm.initialize(graph).ok());
+    const PathVersion version{ProbePathKey{0, 10, 0}, 1, 1};
+
+    // Inside the window a startup transient never isolates and never starts a
+    // campaign.
+    plm.onBusinessPathError(makeEvidence(0, 10, 0),
+                            BusinessErrorKind::kPathFault, clock.now());
+    EXPECT_EQ(healthOf(plm, version).health, LinkHealth::kEligibleUnverified);
+    EXPECT_EQ(plm.stats().business_fault_in_grace, 1U);
+    EXPECT_TRUE(plm.campaignView().empty());
+
+    // Past the window the same evidence isolates immediately.
+    clock.advance(params.businessFaultGraceNs() + 1);
+    plm.onBusinessPathError(makeEvidence(0, 10, 0),
+                            BusinessErrorKind::kPathFault, clock.now());
+    EXPECT_EQ(healthOf(plm, version).health, LinkHealth::kIsolated);
+    EXPECT_EQ(plm.stats().business_fault_in_grace, 1U);
+}
+
+TEST(UbProbeLinkManagerTest, StaleBusinessEvidenceDoesNotIsolateTheVersion) {
+    TestClock clock;
+    ProbeLinkManager plm(defaultParams(), clock.clock());
+    auto edge = makeEdgeSupply(0, 10, 0);
+    edge.endpoint_generation = 7;
+    auto graph = makeGraph({makePortSupply(0, 1)}, {edge});
+    ASSERT_TRUE(plm.initialize(graph).ok());
+    const PathVersion version{ProbePathKey{0, 10, 0}, 1, 1};
+
+    // Evidence from a retired endpoint generation must not isolate the version
+    // that is in service now.
+    plm.onBusinessPathError(makeEvidence(0, 10, 0, /*endpoint_generation=*/5),
+                            BusinessErrorKind::kPathFault, clock.now());
+    EXPECT_EQ(healthOf(plm, version).health, LinkHealth::kEligibleUnverified);
+    EXPECT_EQ(plm.stats().business_evidence_stale, 1U);
+    EXPECT_TRUE(plm.campaignView().empty());
+
+    // Current evidence still isolates.
+    plm.onBusinessPathError(makeEvidence(0, 10, 0, /*endpoint_generation=*/7),
+                            BusinessErrorKind::kPathFault, clock.now());
+    EXPECT_EQ(healthOf(plm, version).health, LinkHealth::kIsolated);
+    EXPECT_EQ(plm.stats().business_evidence_stale, 1U);
+}
+
 TEST(UbProbeLinkManagerTest, CompletionBeforePostReturnIsSettledOnce) {
     TestClock clock;
     ProbeLinkManager plm(defaultParams(), clock.clock());

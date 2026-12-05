@@ -252,12 +252,16 @@ class FakeUrmaAdapter final : public UrmaAdapter {
     }
     Status importRemoteSegment(const ContextPtr&,
                                const SegmentDescriptor& descriptor,
-                               const SegmentOptions&,
+                               const SegmentOptions& options,
                                RemoteSegmentPtr& segment) override {
         uint64_t address = 0;
         uint64_t length = 0;
         if (!parseDescriptor(descriptor, address, length)) {
             return Status::InvalidArgument("bad descriptor");
+        }
+        {
+            std::lock_guard<std::mutex> lock(imported_accesses_mutex_);
+            imported_accesses_.push_back(options.access);
         }
         segment =
             std::make_shared<FakeRemoteSegment>(address, length, descriptor);
@@ -906,6 +910,10 @@ class FakeUrmaAdapter final : public UrmaAdapter {
     uint32_t lastRegisteredAccess() const {
         return last_registered_access_.load(std::memory_order_acquire);
     }
+    std::vector<uint32_t> importedAccesses() const {
+        std::lock_guard<std::mutex> lock(imported_accesses_mutex_);
+        return imported_accesses_;
+    }
     size_t liveJfcCount() const {
         return live_jfcs_.load(std::memory_order_relaxed);
     }
@@ -1041,6 +1049,8 @@ class FakeUrmaAdapter final : public UrmaAdapter {
     std::atomic<uint64_t> quiesce_calls_{0};
     std::atomic<uint64_t> delete_jetty_calls_{0};
     std::atomic<uint32_t> last_registered_access_{0};
+    mutable std::mutex imported_accesses_mutex_;
+    std::vector<uint32_t> imported_accesses_;
     // Live native-handle counts, used by the standalone probe provider tests to
     // prove that every resource it creates is released again.
     std::atomic<size_t> live_jfcs_{0};

@@ -417,15 +417,16 @@ TEST(TransferEngineConfigOverrideTest, LocalHostnameEnvOverridesMcTentConf) {
 // editing the JSON config. The env var is the authoritative selector
 // (rc | rm, case-insensitive):
 //  - rc sets trans_mode=rc;
-//  - rm sets trans_mode=rm plus physical_only=true and keeps every
-//    jetty_pool/probe value already chosen by the JSON config, so a pooled
-//    RM config stays pooled and an unpooled one does not.
+//  - rm sets trans_mode=rm and keeps every jetty_pool/probe/physical_only
+//    value already chosen by the JSON config, so a pooled RM config stays
+//    pooled and an unpooled one does not.
 // The historical rm_pool/rm_legacy spellings are rejected fail-closed with
 // migration guidance: pooling is an independent switch
 // (transports/ub/jetty_pool/enable or MC_URMA_JETTY_POOL_ENABLE), not a
-// transfer mode. device_identities (required by physical_only) still come
-// from MC_TENT_CONF; an unset/empty env keeps the JSON values; an illegal
-// value fails loadFromEnv with a clear error.
+// transfer mode. physical_only is required only by the pooled RM runtime, so
+// the env var never forces it; device_identities (required by physical_only)
+// still come from MC_TENT_CONF; an unset/empty env keeps the JSON values; an
+// illegal value fails loadFromEnv with a clear error.
 TEST(TransferEngineConfigOverrideTest, UrmaTransModeEnvOverridesMcTentConf) {
     EnvVarGuard conf_guard("MC_TENT_CONF",
                            R"({"transports":{"ub":{"trans_mode":"rc"}}})");
@@ -435,7 +436,9 @@ TEST(TransferEngineConfigOverrideTest, UrmaTransModeEnvOverridesMcTentConf) {
     ASSERT_TRUE(ConfigHelper().loadFromEnv(config).ok());
 
     EXPECT_EQ(config.get("transports/ub/trans_mode", ""), "rm");
-    EXPECT_TRUE(config.get("transports/ub/physical_only", false));
+    // The unpooled RM runtime may run on bonding devices: the env var must
+    // not force physical-only selection.
+    EXPECT_FALSE(config.get("transports/ub/physical_only", false));
 }
 
 TEST(TransferEngineConfigOverrideTest, UrmaTransModeRcFlipsRmJson) {
@@ -473,13 +476,15 @@ TEST(TransferEngineConfigOverrideTest, UrmaTransModeRmKeepsJsonPoolChoice) {
 
 // MC_URMA_TRANS_MODE=rm must not clobber a pooled RM config selected by the
 // JSON config: the jetty_pool/send_pool/native_budget tuning survives the
-// env override, physical_only is aligned, and the full gate resolves to
-// pooled RM with the JSON values still effective.
+// env override, physical_only stays as configured (pooled RM requires it),
+// and the full gate resolves to pooled RM with the JSON values still
+// effective.
 TEST(TransferEngineConfigOverrideTest,
      UrmaTransModeRmKeepsPooledConfigAndTuning) {
     EnvVarGuard conf_guard(
         "MC_TENT_CONF", R"({"transports":{"ub":{)"
                         R"("trans_mode":"rm",)"
+                        R"("physical_only":true,)"
                         R"("jetty_pool":{"enable":true,)"
                         R"("business_desired_serving":7},)"
                         R"("probe":{"enabled":true,"stop_on_recovery":true},)"
@@ -555,6 +560,7 @@ TEST(TransferEngineConfigOverrideTest,
      JettyPoolEnableEnvSelectsPooledRuntime) {
     EnvVarGuard conf_guard("MC_TENT_CONF",
                            R"({"transports":{"ub":{"trans_mode":"rc",)"
+                           R"("physical_only":true,)"
                            R"("probe":{"enabled":false},)"
                            R"("device_identities":[{)"
                            R"("native_device_name":"ubma_0",)"

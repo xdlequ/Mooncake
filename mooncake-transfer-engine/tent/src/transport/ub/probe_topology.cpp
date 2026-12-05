@@ -223,12 +223,18 @@ Status ProbeTopology::resolve(const ProbeParams& params,
                 declaration.id + "'");
         }
         std::vector<const DeviceInfo*> matches;
+        // Diagnostic only: a device that matches this bind but is not a
+        // non-bonding physical port explains an empty match set.
+        bool non_physical_candidates = false;
         for (const auto& device : devices) {
             if (!device.active) continue;
-            if (device.kind != DeviceKind::PHYSICAL) continue;
-            if (isBondingDevice(device)) continue;
             if (!supportsRm(device)) continue;
             if (!matchesBind(device, declaration.bind)) continue;
+            if (device.kind != DeviceKind::PHYSICAL ||
+                isBondingDevice(device)) {
+                non_physical_candidates = true;
+                continue;
+            }
             matches.push_back(&device);
         }
         if (matches.size() != 1) {
@@ -236,7 +242,12 @@ Status ProbeTopology::resolve(const ProbeParams& params,
                 "probe/local_ports '" + declaration.id + "' bind '" +
                 declaration.bind + "' matched " +
                 std::to_string(matches.size()) +
-                " active physical RM EIDs; it must match exactly one");
+                " active physical RM EIDs; it must match exactly one" +
+                (non_physical_candidates
+                     ? " (probe only ever runs on a non-bonding physical port; "
+                       "a bonding or non-physical device matches this bind but "
+                       "is never a probe port)"
+                     : ""));
         }
         const DeviceInfo& device = *matches.front();
         if (!declaration.eid.empty() &&

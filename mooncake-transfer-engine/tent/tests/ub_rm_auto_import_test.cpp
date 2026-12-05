@@ -630,6 +630,21 @@ TEST(UbAutoImportTest, CollectSkipsBondingBeforeApplyingEidLimit) {
     EXPECT_EQ(identities.front().eid_index, 34U);
 }
 
+TEST(UbAutoImportTest, CollectKeepsBondingForUnpooledRm) {
+    auto bonding = rmCapableDevice();
+    bonding.eid_index = 34;
+    bonding.eid = "0001:0000:0000:0022:0000:0000:0000:0000";
+    bonding.kind = DeviceKind::BONDING;
+
+    std::vector<DeviceIdentity> identities;
+    ASSERT_TRUE(
+        collectLocalDeviceIdentities({bonding}, identities, 1, false).ok());
+    ASSERT_EQ(identities.size(), 1U);
+    EXPECT_EQ(identities.front().kind, DeviceKind::BONDING);
+    EXPECT_EQ(deviceIdentitiesToJson(identities).front().at("kind"),
+              "bonding");
+}
+
 TEST(UbAutoImportTest, DeviceIdentitiesToJsonMatchesManualSchema) {
     const auto device = rmCapableDevice();
     std::vector<DeviceIdentity> identities;
@@ -738,6 +753,20 @@ TEST(UbAutoImportTest, AnchorRejectsMissingOrMalformedMetadata) {
         anchorPeerIdentityFromSegment(
             makeSegmentWithUbDevice("peer-node", bonding_device), 0, expected)
             .IsNotImplemented());
+    // The unpooled RM runtime accepts a bonding peer and anchors its kind.
+    ASSERT_TRUE(anchorPeerIdentityFromSegment(
+                    makeSegmentWithUbDevice("peer-node", bonding_device), 0,
+                    expected, /*require_physical=*/false)
+                    .ok());
+    EXPECT_EQ(expected.device_kind, "BONDING");
+    // A virtual peer stays rejected even for the unpooled RM runtime.
+    auto virtual_device = device;
+    virtual_device.kind = DeviceKind::VIRTUAL;
+    virtual_device.kind_source = DeviceKindSource::EXPLICIT_CONFIG;
+    EXPECT_TRUE(anchorPeerIdentityFromSegment(
+                    makeSegmentWithUbDevice("peer-node", virtual_device), 0,
+                    expected, /*require_physical=*/false)
+                    .IsNotImplemented());
 
     // Peer metadata without the RM transport mode.
     auto rc_only_device = device;

@@ -760,6 +760,11 @@ class UbWorkers final : public gate::Sink {
     const ProbeTopology* probe_topology_{nullptr};
     // Declared-edge kParamError invalidation (closed-loop design §5.6.3).
     ParamErrorEdgeTracker param_error_edges_;
+    // URMA_CR_LOC_ACCESS_ERR cannot be attributed to a single cause (link down
+    // vs local token/permission problem), so it only becomes path-fault
+    // evidence after ProbeParams::failure_threshold consecutive occurrences on
+    // the same path.
+    ConsecutiveErrorTracker local_access_error_edges_;
     std::atomic<uint64_t> business_deadline_timeouts_{0};
     std::atomic<uint64_t> last_rail_log_ns_{0};
     std::atomic<uint64_t> declared_candidates_total_{0};

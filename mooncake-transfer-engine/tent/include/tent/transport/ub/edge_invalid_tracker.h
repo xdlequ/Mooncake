@@ -68,6 +68,39 @@ class ParamErrorEdgeTracker {
     std::atomic<uint64_t> invalidations_{0};
 };
 
+// Consecutive same-class error counter for one evidence class. Unlike
+// ParamErrorEdgeTracker it never invalidates an edge: it only answers "has
+// this path produced `threshold` consecutive errors of this class", and any
+// other evidence (a success or a different error class) breaks the streak.
+// Used for URMA error codes that cannot be attributed to a single cause -
+// URMA_CR_LOC_ACCESS_ERR is both "link down" and "local token/permission
+// problem" - so a local resource problem cannot isolate a path on its first
+// occurrence.
+class ConsecutiveErrorTracker {
+   public:
+    explicit ConsecutiveErrorTracker(uint32_t threshold)
+        : threshold_(threshold) {}
+
+    // True when this error must be reported as path evidence. A key that is
+    // not modelled by the probe graph (invalid) is always reported.
+    bool noteError(const ProbePathKey& key) {
+        if (threshold_ <= 1 || !key.valid()) return true;
+        std::lock_guard<std::mutex> lock(mutex_);
+        return ++streak_[key] >= threshold_;
+    }
+
+    void noteSuccess(const ProbePathKey& key) {
+        if (threshold_ <= 1 || !key.valid()) return;
+        std::lock_guard<std::mutex> lock(mutex_);
+        streak_.erase(key);
+    }
+
+   private:
+    const uint32_t threshold_;
+    mutable std::mutex mutex_;
+    std::map<ProbePathKey, uint32_t> streak_;
+};
+
 }  // namespace mooncake::tent::ub
 
 #endif  // TENT_TRANSPORT_UB_EDGE_INVALID_TRACKER_H_
