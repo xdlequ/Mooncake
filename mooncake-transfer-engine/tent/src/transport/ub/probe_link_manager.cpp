@@ -298,6 +298,13 @@ void ProbeLinkManager::emitEffects(const Effects& effects) {
                                 effects.error_epoch, effects.path,
                                 effects.reason);
     }
+    if (report != nullptr) {
+        for (const auto& path : effects.area_reimports) {
+            LOG(WARNING) << "UB probe area re-import requested: "
+                         << pathText(path);
+            report->requestAreaReimport(path);
+        }
+    }
     // Every externally visible state change wakes the scheduler: releases of a
     // port slot, peer budget or queue entry can make a different path due even
     // when the health bucket did not change.
@@ -1128,6 +1135,17 @@ void ProbeLinkManager::applyLocked(const Completion& completion,
                 // 1000ms interval and delay link-up detection by up to 3s.
                 runtime.backoff_ns = params_.intervalNs();
                 runtime.next_probe_ns = now_ns + runtime.backoff_ns;
+                // A lane rebuild only replaces the local probe Jetty: the
+                // remote area import lives in the peer directory and is reused
+                // for as long as the peer descriptor is unchanged. When that
+                // import binding goes stale at driver level every WRITE fails
+                // forever, so ask for a re-import once the failures persist.
+                if (params_.area_reimport_threshold != 0 &&
+                    runtime.consecutive_failures %
+                            params_.area_reimport_threshold ==
+                        0) {
+                    effects.area_reimports.push_back(version);
+                }
             }
             LOG(WARNING) << "UB probe path local access error: "
                          << pathText(version)
@@ -1198,6 +1216,14 @@ void ProbeLinkManager::applyLocked(const Completion& completion,
                     Status::InternalError("probe area config error"), effects);
                 markPortPendingLocked(port, PendingReason::kLaneRetired,
                                       now_ns);
+            } else if (params_.area_reimport_threshold != 0 &&
+                       runtime.consecutive_failures %
+                               params_.area_reimport_threshold ==
+                           0) {
+                // Same stale-import escape as the LOCAL_ACCESS_ERROR branch:
+                // the lane rebuild above cannot repair a remote area import
+                // that the directory keeps reusing.
+                effects.area_reimports.push_back(version);
             }
             return;
         case CompletionCategory::LOCAL_DEVICE_ERROR:

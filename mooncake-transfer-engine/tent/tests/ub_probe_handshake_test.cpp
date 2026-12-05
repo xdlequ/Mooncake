@@ -313,6 +313,49 @@ TEST(UbProbeHandshakeTest, BuildsProviderGraphWithOnePeerAndPort) {
     EXPECT_TRUE(adapter->shutdown().ok());
 }
 
+TEST(UbProbeHandshakeTest, InvalidatedEdgeIsReimportedWithoutDescriptorChange) {
+    auto adapter = std::make_shared<FakeUrmaAdapter>(fakeDevice());
+    ASSERT_TRUE(adapter->initialize().ok());
+    ContextPtr context;
+    ASSERT_TRUE(adapter->openContext(fakeDevice(), context).ok());
+
+    StubPeerSource source({makePeer(0, 42, 0)});
+    HandshakeProbePeerDirectory directory(adapter, {{0, context}}, &source);
+
+    std::vector<ProbeEdgeSupply> edges;
+    ASSERT_TRUE(directory.snapshotEdges(edges).ok());
+    ASSERT_EQ(edges.size(), 1U);
+    const PathVersion version = edges[0].version;
+    EXPECT_EQ(directory.importCount(), 1U);
+
+    // An unchanged descriptor keeps reusing the cached import.
+    edges.clear();
+    ASSERT_TRUE(directory.snapshotEdges(edges).ok());
+    EXPECT_EQ(directory.importCount(), 1U);
+
+    // A driver-level stale binding cannot be observed from the descriptor, so
+    // the caller invalidates the edge explicitly.
+    ASSERT_TRUE(directory.invalidateEdges({version}).ok());
+    EXPECT_EQ(directory.cachedEdgeCount(), 0U);
+
+    edges.clear();
+    ASSERT_TRUE(directory.snapshotEdges(edges).ok());
+    ASSERT_EQ(edges.size(), 1U);
+    EXPECT_EQ(edges[0].version, version);
+    EXPECT_EQ(directory.importCount(), 2U);
+    EXPECT_EQ(adapter->liveRemoteSegmentCount(), 1U);
+
+    // An unknown path is a no-op.
+    ASSERT_TRUE(directory.invalidateEdges(
+                    {PathVersion{ProbePathKey{0, 99, 0}, 1, 1}})
+                    .ok());
+    EXPECT_EQ(directory.cachedEdgeCount(), 1U);
+
+    ASSERT_TRUE(directory.shutdown().ok());
+    EXPECT_TRUE(adapter->closeContext(context).ok());
+    EXPECT_TRUE(adapter->shutdown().ok());
+}
+
 }  // namespace
 }  // namespace ub
 }  // namespace tent

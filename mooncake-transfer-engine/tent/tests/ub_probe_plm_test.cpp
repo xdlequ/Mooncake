@@ -918,6 +918,53 @@ TEST(UbProbeLinkManagerTest, LocalAccessErrorIsolatesAndRetiresLaneOnce) {
     ASSERT_EQ(reports.retire_calls.size(), 1U);
 }
 
+TEST(UbProbeLinkManagerTest, PersistentLocalAccessErrorRequestsAreaReimport) {
+    TestClock clock;
+    auto params = defaultParams();
+    params.area_reimport_threshold = 2;
+    ProbeLinkManager plm(params, clock.clock());
+    RecordingReportSink reports;
+    plm.setReportSink(&reports);
+    auto graph = makeGraph({makePortSupply(0, 1)}, {makeEdgeSupply(0, 10, 0)});
+    ASSERT_TRUE(plm.initialize(graph).ok());
+    const PathVersion version{ProbePathKey{0, 10, 0}, 1, 1};
+
+    plm.onBusinessPathError(makeEvidence(0, 10, 0),
+                            BusinessErrorKind::kPathFault, clock.now());
+    uint64_t token_seq = 0;
+    auto first = postNext(plm, token_seq, clock.now());
+    ASSERT_TRUE(first.has_value());
+    plm.onPostResult(first->record, ProbePostOutcome::kAccepted, clock.now());
+    ASSERT_TRUE(plm.onProbeCompletion(
+        makeCompletion(first->token, CompletionCategory::LOCAL_ACCESS_ERROR),
+        clock.now()));
+    // The first failure only retires the lane.
+    EXPECT_TRUE(reports.area_reimports.empty());
+    EXPECT_EQ(plm.stats().probe_lane_retire, 1U);
+
+    // The lane rebuild cannot repair a stale remote area import, so the
+    // failures must escalate to a re-import request.
+    ProbeEvent event;
+    event.kind = ProbeEventKind::kProbeHandleReplaced;
+    event.local_nic = 0;
+    event.graph_epoch = plm.graphEpoch();
+    event.event_seq = 1;
+    event.port = makePortSupply(0, 2);
+    ASSERT_TRUE(plm.onPoolAvailabilityChange(event).ok());
+
+    clock.advance(1000ULL * 1000 * 1000);
+    auto second = postNext(plm, token_seq, clock.now());
+    ASSERT_TRUE(second.has_value());
+    plm.onPostResult(second->record, ProbePostOutcome::kAccepted, clock.now());
+    ASSERT_TRUE(plm.onProbeCompletion(
+        makeCompletion(second->token, CompletionCategory::LOCAL_ACCESS_ERROR),
+        clock.now()));
+    ASSERT_EQ(reports.area_reimports.size(), 1U);
+    EXPECT_EQ(reports.area_reimports.front(), version);
+    // The escalation never adds a second lane retire.
+    EXPECT_EQ(plm.stats().probe_lane_retire, 1U);
+}
+
 TEST(UbProbeLinkManagerTest, HandleReplacedPreservesBackoff) {
     TestClock clock;
     ProbeLinkManager plm(defaultParams(), clock.clock());

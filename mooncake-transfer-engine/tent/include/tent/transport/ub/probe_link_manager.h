@@ -395,6 +395,9 @@ class ProbeLinkManager final : public ProbeAvailabilitySink {
         PathVersion path;
         Status reason;
         bool bump{false};
+        // Paths whose remote probe area import must be dropped and re-imported
+        // by the peer directory (persistent local access errors).
+        std::vector<PathVersion> area_reimports;
         struct HealthTransition {
             PathVersion version;
             LinkHealth from{LinkHealth::kEligibleUnverified};

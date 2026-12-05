@@ -19,7 +19,9 @@
 #include <gtest/gtest.h>
 #include <unistd.h>
 
+#include <chrono>
 #include <memory>
+#include <thread>
 #include <vector>
 
 #include "tent/transport/ub/probe_provider_standalone.h"
@@ -49,7 +51,20 @@ class StubPeerDirectory final : public ProbePeerDirectory {
         return Status::OK();
     }
 
+    // Models a re-import: the published descriptor is unchanged, only the
+    // imported handle is new.
+    Status invalidateEdges(const std::vector<PathVersion>& versions) override {
+        invalidated.insert(invalidated.end(), versions.begin(), versions.end());
+        for (auto& edge : edges_) {
+            edge.area_segment = std::make_shared<FakeRemoteSegment>(
+                edge.area_address, 4096, makeDescriptor(edge.area_address, 4096));
+        }
+        return Status::OK();
+    }
+
     void set(std::vector<ProbeEdgeSupply> edges) { edges_ = std::move(edges); }
+
+    std::vector<PathVersion> invalidated;
 
    private:
     std::vector<ProbeEdgeSupply> edges_;
@@ -402,6 +417,72 @@ TEST(UbProbeStandaloneProviderTest, RefreshEmitsIncrementalGraphEvents) {
     sink.events.clear();
     ASSERT_TRUE(provider.refreshPeerEdges().ok());
     EXPECT_TRUE(sink.events.empty());
+
+    ASSERT_TRUE(provider.shutdown().ok());
+    EXPECT_TRUE(adapter->closeContext(context).ok());
+    EXPECT_TRUE(adapter->shutdown().ok());
+}
+
+TEST(UbProbeStandaloneProviderTest, ReimportedAreaHandleEmitsAreaReplaced) {
+    auto adapter = std::make_shared<FakeUrmaAdapter>(fakeDevice());
+    ASSERT_TRUE(adapter->initialize().ok());
+    ContextPtr context;
+    ASSERT_TRUE(adapter->openContext(fakeDevice(), context).ok());
+
+    StubPeerDirectory directory({makeEdge(0, 42, 0)});
+    auto params = makeProbeParams();
+    params.dynamic_edges = true;
+    StandaloneProbeResourceProvider provider(
+        adapter, params, {ProbeLocalPortConfig{0, context, nullptr, 1}},
+        &directory);
+    ProbeGraph graph;
+    ASSERT_TRUE(provider.snapshot(graph).ok());
+
+    RecordingAvailabilitySink sink;
+    provider.setAvailabilitySink(&sink);
+
+    // A re-import of the same published descriptor changes nothing but the
+    // imported handle, and the link manager must adopt it.
+    directory.set({makeEdge(0, 42, 0)});
+    ASSERT_TRUE(provider.refreshPeerEdges().ok());
+    ASSERT_EQ(sink.events.size(), 1U);
+    EXPECT_EQ(sink.events[0].kind, ProbeEventKind::kAreaReplaced);
+
+    ASSERT_TRUE(provider.shutdown().ok());
+    EXPECT_TRUE(adapter->closeContext(context).ok());
+    EXPECT_TRUE(adapter->shutdown().ok());
+}
+
+TEST(UbProbeStandaloneProviderTest,
+     AreaReimportRequestIsServedOnTheMaintenanceThread) {
+    auto adapter = std::make_shared<FakeUrmaAdapter>(fakeDevice());
+    ASSERT_TRUE(adapter->initialize().ok());
+    ContextPtr context;
+    ASSERT_TRUE(adapter->openContext(fakeDevice(), context).ok());
+
+    StubPeerDirectory directory({makeEdge(0, 42, 0)});
+    auto params = makeProbeParams();
+    params.dynamic_edges = true;
+    StandaloneProbeResourceProvider provider(
+        adapter, params, {ProbeLocalPortConfig{0, context, nullptr, 1}},
+        &directory);
+    ProbeGraph graph;
+    ASSERT_TRUE(provider.snapshot(graph).ok());
+    const PathVersion version = graph.edges.at(0).version;
+
+    RecordingAvailabilitySink sink;
+    provider.setAvailabilitySink(&sink);
+
+    provider.requestAreaReimport(version);
+    // The request is queued; the invalidation and the graph refresh run on the
+    // provider's own thread.
+    for (int attempt = 0; attempt < 200 && sink.events.empty(); ++attempt) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    ASSERT_EQ(directory.invalidated.size(), 1U);
+    EXPECT_EQ(directory.invalidated.front(), version);
+    ASSERT_EQ(sink.events.size(), 1U);
+    EXPECT_EQ(sink.events[0].kind, ProbeEventKind::kAreaReplaced);
 
     ASSERT_TRUE(provider.shutdown().ok());
     EXPECT_TRUE(adapter->closeContext(context).ok());

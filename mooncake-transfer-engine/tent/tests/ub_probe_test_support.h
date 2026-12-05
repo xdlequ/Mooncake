@@ -146,7 +146,12 @@ class RecordingReportSink : public ProbeReportSink {
         ++handoff_calls;
     }
 
+    void requestAreaReimport(const PathVersion& path) override {
+        area_reimports.push_back(path);
+    }
+
     std::vector<RetireCall> retire_calls;
+    std::vector<PathVersion> area_reimports;
     // The handoff payload keeps its segment references so tests can check that
     // the PLM transferred ownership instead of releasing early.
     std::vector<ProbeHandoff> handoffs;

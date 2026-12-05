@@ -1049,6 +1049,10 @@ Status StandaloneProbeResourceProvider::snapshot(ProbeGraph& graph) {
 Status StandaloneProbeResourceProvider::refreshPeerEdges() {
     std::lock_guard<std::mutex> lock(mutex_);
     SnapshotUpdate snapshot_update{this};
+    return refreshEdgesLocked();
+}
+
+Status StandaloneProbeResourceProvider::refreshEdgesLocked() {
     if (shut_down_ || !accepting_) return Status::OK();
     if (!initialized_ || graph_epoch_ == 0) {
         return Status::InvalidArgument("probe graph is not initialized");
@@ -1065,6 +1069,43 @@ Status StandaloneProbeResourceProvider::refreshPeerEdges() {
         next.emplace(edge.version, std::move(edge));
     }
     return applyEdgeDiffLocked(next);
+}
+
+void StandaloneProbeResourceProvider::requestAreaReimport(
+    const PathVersion& path) {
+    {
+        std::lock_guard<std::mutex> lock(reimport_mutex_);
+        if (pending_reimports_.size() >= 256) {
+            LOG_EVERY_N(WARNING, 100)
+                << "UB standalone probe provider: re-import queue is full; "
+                   "dropping request for local_nic="
+                << path.path.local_nic;
+            return;
+        }
+        pending_reimports_.push_back(path);
+    }
+    rebuild_cv_.notify_one();
+}
+
+void StandaloneProbeResourceProvider::processReimports(
+    const std::vector<PathVersion>& paths) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    SnapshotUpdate snapshot_update{this};
+    if (directory_ == nullptr) return;
+    auto status = directory_->invalidateEdges(paths);
+    if (!status.ok()) {
+        LOG_EVERY_N(WARNING, 100)
+            << "UB standalone probe provider: area re-import invalidation "
+               "failed: "
+            << status.ToString();
+        return;
+    }
+    status = refreshEdgesLocked();
+    if (!status.ok()) {
+        LOG_EVERY_N(WARNING, 100)
+            << "UB standalone probe provider: area re-import refresh failed: "
+            << status.ToString();
+    }
 }
 
 Status StandaloneProbeResourceProvider::applyEdgeDiffLocked(
@@ -1095,7 +1136,12 @@ Status StandaloneProbeResourceProvider::applyEdgeDiffLocked(
     };
     const auto same_volatile = [](const ProbeEdgeSupply& lhs,
                                   const ProbeEdgeSupply& rhs) {
-        return lhs.area_epoch == rhs.area_epoch &&
+        // The imported area handle is part of the volatile state: a re-import
+        // of the same published descriptor produces a new segment that the
+        // link manager must adopt, otherwise it keeps probing through the
+        // stale import.
+        return lhs.area_segment.get() == rhs.area_segment.get() &&
+               lhs.area_epoch == rhs.area_epoch &&
                lhs.area_address == rhs.area_address &&
                lhs.area_length == rhs.area_length &&
                lhs.remote_jetty.id == rhs.remote_jetty.id &&
@@ -1256,6 +1302,7 @@ void StandaloneProbeResourceProvider::retryRetainedLocked() {
 void StandaloneProbeResourceProvider::maintenanceLoop() {
     for (;;) {
         RetireRequest request;
+        std::vector<PathVersion> reimports;
         {
             std::unique_lock<std::mutex> lock(rebuild_mutex_);
             const bool ready = rebuild_cv_.wait_for(
@@ -1263,10 +1310,21 @@ void StandaloneProbeResourceProvider::maintenanceLoop() {
                     return rebuild_stopping_ || !rebuild_queue_.empty();
                 });
             if (rebuild_stopping_ && rebuild_queue_.empty()) break;
-            if (!ready && rebuild_queue_.empty()) {
+            {
+                std::lock_guard<std::mutex> reimport_lock(reimport_mutex_);
+                reimports.swap(pending_reimports_);
+            }
+            if (!ready && rebuild_queue_.empty() && reimports.empty()) {
                 lock.unlock();
                 std::lock_guard<std::mutex> state(mutex_);
                 if (!shut_down_) retryRetainedLocked();
+                continue;
+            }
+            if (rebuild_queue_.empty()) {
+                // Only area re-imports are pending: run them on this thread so
+                // no native import ever happens on a poller.
+                lock.unlock();
+                if (!reimports.empty()) processReimports(reimports);
                 continue;
             }
             const auto now = steadyNowNs();
@@ -1282,6 +1340,7 @@ void StandaloneProbeResourceProvider::maintenanceLoop() {
             rebuild_active_ = true;
         }
         processRetire(request);
+        if (!reimports.empty()) processReimports(reimports);
         {
             std::lock_guard<std::mutex> lock(rebuild_mutex_);
             rebuild_active_ = false;

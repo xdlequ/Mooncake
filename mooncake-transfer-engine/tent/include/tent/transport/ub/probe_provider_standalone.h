@@ -87,6 +87,14 @@ class ProbePeerDirectory {
     virtual ~ProbePeerDirectory() = default;
 
     virtual Status snapshotEdges(std::vector<ProbeEdgeSupply>& edges) = 0;
+
+    // Drops the cached remote area imports of the given paths so the next
+    // snapshotEdges() imports them again. A directory without cached imports
+    // has nothing to invalidate.
+    virtual Status invalidateEdges(const std::vector<PathVersion>& versions) {
+        (void)versions;
+        return Status::OK();
+    }
 };
 
 // Creates and owns probe-native resources independently of the business Jetty
@@ -172,6 +180,11 @@ class StandaloneProbeResourceProvider final : public ProbeResourceProvider {
     void retireProbeLane(const LaneKey& lane, uint64_t jetty_generation,
                          uint64_t error_epoch, const PathVersion& path,
                          const Status& reason) override;
+
+    // Queues a remote area re-import for `path`. The directory invalidation and
+    // the graph refresh run on the maintenance thread, never on the caller's
+    // (poller) thread.
+    void requestAreaReimport(const PathVersion& path) override;
 
     // Unresolved responsibility handoff. References stay quarantined until
     // shutdown; retired pages are unregistered only after both the quarantine
@@ -328,6 +341,10 @@ class StandaloneProbeResourceProvider final : public ProbeResourceProvider {
     void retryRetainedLocked();
     void maintenanceLoop();
     void processRetire(const RetireRequest& request);
+    // Invalidates the queued remote area imports in the directory and applies
+    // the refreshed edge set. Runs on the maintenance thread.
+    void processReimports(const std::vector<PathVersion>& paths);
+    Status refreshEdgesLocked();
     Status discoverLocked();
     uint32_t probeDepth(const PortState& port) const;
     Status createLocalResourcesLocked();
@@ -366,6 +383,8 @@ class StandaloneProbeResourceProvider final : public ProbeResourceProvider {
     std::condition_variable rebuild_cv_;
     std::condition_variable rebuild_idle_cv_;
     std::deque<RetireRequest> rebuild_queue_;
+    std::mutex reimport_mutex_;
+    std::vector<PathVersion> pending_reimports_;
     bool rebuild_stopping_{false};
     bool rebuild_active_{false};
     const std::shared_ptr<UrmaAdapter> adapter_;

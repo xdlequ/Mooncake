@@ -636,6 +636,10 @@ struct UbParams {
             config, "transports/ub/probe/business_fault_grace_ms",
             parsed.probe.business_fault_grace_ms,
             parsed.probe.business_fault_grace_ms));
+        CHECK_STATUS(readNonNegative(
+            config, "transports/ub/probe/area_reimport_threshold",
+            parsed.probe.area_reimport_threshold,
+            parsed.probe.area_reimport_threshold));
         // stop_on_recovery and recover_success_threshold are fixed values in
         // W1: any other value is rejected instead of being silently ignored.
         CHECK_STATUS(readFixedBool(

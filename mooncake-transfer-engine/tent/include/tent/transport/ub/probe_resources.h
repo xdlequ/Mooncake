@@ -226,6 +226,14 @@ class ProbeReportSink {
                                  uint64_t error_epoch, const PathVersion& path,
                                  const Status& reason) = 0;
 
+    // Non-blocking request to drop the cached remote probe area import of one
+    // path so the next directory snapshot re-imports it. Used when probes keep
+    // failing with a local access error that a lane rebuild cannot repair.
+    // Providers without a directory ignore it.
+    virtual void requestAreaReimport(const PathVersion& path) {
+        (void)path;
+    }
+
     virtual void handoffUnproven(const ProbeHandoff& handoff) = 0;
 };
 

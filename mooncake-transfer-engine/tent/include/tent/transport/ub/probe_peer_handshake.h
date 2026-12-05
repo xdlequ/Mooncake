@@ -89,6 +89,12 @@ class HandshakeProbePeerDirectory final : public ProbePeerDirectory {
 
     Status snapshotEdges(std::vector<ProbeEdgeSupply>& edges) override;
 
+    // Drops the cached import of every named path so the next snapshotEdges()
+    // imports the peer area again. The peer's descriptor does not have to
+    // change: a driver-level import binding can go stale while the published
+    // descriptor stays identical.
+    Status invalidateEdges(const std::vector<PathVersion>& versions) override;
+
     // Releases every imported peer probe area. Idempotent; the provider is
     // shut down before the directory in the transport teardown order.
     Status shutdown();

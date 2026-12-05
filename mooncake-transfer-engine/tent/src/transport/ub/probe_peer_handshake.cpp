@@ -221,6 +221,32 @@ Status HandshakeProbePeerDirectory::snapshotEdges(
     return Status::OK();
 }
 
+Status HandshakeProbePeerDirectory::invalidateEdges(
+    const std::vector<PathVersion>& versions) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (shut_down_) {
+        return Status::InvalidArgument("probe peer directory is shut down");
+    }
+    std::vector<RemoteSegmentPtr> retired;
+    for (const auto& version : versions) {
+        EdgeKey key{version.path.local_nic, version.path.segment_id,
+                    version.path.remote_nic, version.topology_epoch,
+                    version.target_epoch};
+        auto existing = cache_.find(key);
+        if (existing == cache_.end()) continue;
+        if (existing->second.edge.area_segment) {
+            retired.push_back(std::move(existing->second.edge.area_segment));
+        }
+        cache_.erase(existing);
+    }
+    // The cache no longer references these imports; an in-flight probe record
+    // that still holds one keeps it alive until it settles.
+    for (auto& segment : retired) {
+        if (segment) (void)adapter_->unimportRemoteSegment(segment);
+    }
+    return Status::OK();
+}
+
 Status HandshakeProbePeerDirectory::shutdown() {
     std::lock_guard<std::mutex> lock(mutex_);
     if (shut_down_) return Status::OK();

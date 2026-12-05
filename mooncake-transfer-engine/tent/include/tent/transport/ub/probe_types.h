@@ -372,6 +372,13 @@ struct ProbeParams {
     // isolation with no recovery path. 0 disables the grace window.
     uint32_t failure_threshold{3};
     uint64_t business_fault_grace_ms{3000};
+    // Consecutive probe LOCAL_ACCESS_ERROR / MEMORY_ERROR completions on one
+    // path after which the remote probe area import is invalidated so the next
+    // directory snapshot re-imports it. A driver-level import binding that goes
+    // stale (tpid reuse, peer-side import churn) otherwise fails every probe
+    // WRITE forever: the lane is retired only once and the directory reuses an
+    // import whose descriptor hex never changes. 0 disables the escalation.
+    uint32_t area_reimport_threshold{3};
     // F8: consecutive retryable post rejections after which the verification
     // obligation is abandoned explicitly (and counted) instead of silently
     // dropped.
