@@ -1226,6 +1226,45 @@ TEST(UbJettyDrainControllerTest,
     EXPECT_EQ(harness.tombstones().size(), inserted);
 }
 
+// hc's retry model keeps a member alive when one shutdown pass cannot prove
+// its destruction. The next explicit pass must retry it on the pinned shutdown
+// task after the controller stopped, without starting a second native drain.
+TEST(UbJettyDrainControllerTest,
+     AsyncShutdownRetriesAQuarantinedMemberOnTheSecondPass) {
+    // background_delete is part of the asynchronous shutdown gate, so it must
+    // be on for the controller-backed path to be exercised.
+    DrainHarness harness(/*async_drain=*/true, /*with_controller=*/true,
+                         /*extra=*/1, /*background_delete=*/true);
+    ASSERT_TRUE(harness.retireFaulted(/*fence_hardware=*/true).ok());
+    ASSERT_TRUE(harness.pool()
+                    .quarantineDrain(harness.lastLane(), "test isolation")
+                    .ok());
+    ASSERT_EQ(harness.pool().stats().quarantined_members, 1U);
+    ASSERT_EQ(harness.adapter().liveJettyCount(), 1U);
+
+    // First pass: only the quarantined member remains. The pass fails closed
+    // and stops the controller instead of repeating provider calls it just
+    // failed to prove.
+    const Status first = harness.pool().drainIdle(5000);
+    ASSERT_TRUE(first.IsTooManyRequests()) << first.ToString();
+    EXPECT_EQ(harness.pool().unprovenCount(), 1U);
+    EXPECT_EQ(harness.adapter().deleteJettyCalls(), 0U);
+    EXPECT_EQ(harness.adapter().liveJettyCount(), 1U);
+    EXPECT_EQ(harness.budget().snapshot(DrainHarness::kDeviceKey).total_jetties,
+              1U);
+
+    // Second pass: the controller is down, so the quarantined entry is retried
+    // synchronously and the ownership graph is released.
+    ASSERT_TRUE(harness.pool().drainIdle(5000).ok());
+    EXPECT_EQ(harness.pool().unprovenCount(), 0U);
+    EXPECT_EQ(harness.pool().stats().quarantined_members, 0U);
+    EXPECT_EQ(harness.pool().stats().delete_consumed, 1U);
+    EXPECT_EQ(harness.adapter().deleteJettyCalls(), 1U);
+    EXPECT_EQ(harness.adapter().liveJettyCount(), 0U);
+    EXPECT_EQ(harness.budget().snapshot(DrainHarness::kDeviceKey).total_jetties,
+              0U);
+}
+
 }  // namespace
 }  // namespace ub
 }  // namespace tent
