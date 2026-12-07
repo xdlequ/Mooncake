@@ -2366,16 +2366,18 @@ struct UbTransport::Impl {
         }
         if (incumbent_replaced) {
             // A new RM incarnation invalidates what this port published to the
-            // peer, including the probe area the peer imported: every probe
-            // WRITE through that import keeps failing with a local access
-            // error. Re-register the area (new descriptor, bumped area_epoch)
-            // so the peer re-imports on its next handshake. The request is
-            // queued and served on the provider maintenance thread; this RPC
-            // thread never touches native probe resources.
+            // peer: the probe Jetty (the peer caches a remote-target import
+            // against it) and the probe area it imported. Refresh both so the
+            // peer stops writing through a binding from the previous
+            // incarnation; re-importing the area alone was proven insufficient
+            // (the peer adopted the newest area epoch and still failed every
+            // probe WRITE). The request is queued and served on the provider
+            // maintenance thread; this RPC thread never touches native probe
+            // resources.
             if (auto standalone =
                     std::dynamic_pointer_cast<ub::StandaloneProbeResourceProvider>(
                         probe_provider)) {
-                standalone->requestAreaReregistration(context->topologyId());
+                standalone->requestIncarnationRefresh(context->topologyId());
             }
         }
         if (status.ok()) {

@@ -756,6 +756,21 @@ class UrmaAdapter {
         return status;
     }
 
+    // Detaches the cached remote-target imports of `jetty` so the next WR
+    // imports the target afresh. The per-Jetty cache is keyed by
+    // {eid, id, uasid, token} and carries no peer incarnation, so a peer that
+    // re-creates its Jetty under a reused id leaves this Jetty posting through
+    // an import of a destroyed incarnation: every WR then completes with
+    // URMA_CR_LOC_ACCESS_ERR while the area import and the published
+    // descriptor both look correct. Already-posted WRs keep their import: the
+    // detached handles are only unimported when the Jetty is closed.
+    //
+    // Default is a no-op for adapters without a target cache.
+    virtual Status invalidateTargetImports(const JettyPtr& jetty) {
+        (void)jetty;
+        return Status::OK();
+    }
+
     Status pollWithDeferred(const JfcPtr& jfc, size_t maximum,
                             std::vector<Completion>& completions) {
         completions.clear();

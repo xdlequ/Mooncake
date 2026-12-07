@@ -1089,14 +1089,14 @@ void StandaloneProbeResourceProvider::requestAreaReimport(
     rebuild_cv_.notify_one();
 }
 
-void StandaloneProbeResourceProvider::requestAreaReregistration(
+void StandaloneProbeResourceProvider::requestIncarnationRefresh(
     Topology::NicID local_nic) {
     if (local_nic < 0) return;
     {
         std::lock_guard<std::mutex> lock(reimport_mutex_);
         if (pending_area_reregistrations_.size() >= 256) {
             LOG_EVERY_N(WARNING, 100)
-                << "UB standalone probe provider: area re-registration queue "
+                << "UB standalone probe provider: incarnation refresh queue "
                    "is full; dropping request for local_nic="
                 << local_nic;
             return;
@@ -1107,6 +1107,47 @@ void StandaloneProbeResourceProvider::requestAreaReregistration(
             return;
         }
         pending_area_reregistrations_.push_back(local_nic);
+    }
+
+    // The area pass alone cannot repair what a peer cached against the probe
+    // Jetty, so queue a lane rebuild through the proven retire path as well.
+    RetireRequest request;
+    bool queued_lane = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (initialized_ && !shut_down_) {
+            auto port = std::find_if(
+                ports_.begin(), ports_.end(),
+                [&](const PortState& candidate) {
+                    return candidate.config.local_nic == local_nic;
+                });
+            const uint64_t now = steadyNowNs();
+            if (port != ports_.end() && port->probe_jetty &&
+                port->lifecycle == PortLifecycle::kActive &&
+                (port->last_incarnation_refresh_ns == 0 ||
+                 now - port->last_incarnation_refresh_ns >=
+                     kIncarnationRefreshMinIntervalNs)) {
+                port->last_incarnation_refresh_ns = now;
+                request.lane = LaneKey{local_nic, port->probe_jetty->id(),
+                                       port->config.generation};
+                request.generation = port->config.generation;
+                request.error_epoch = 0;
+                request.path = PathVersion{};
+                request.path.path.local_nic = local_nic;
+                request.reason = Status::InternalError(
+                    "peer incarnation advanced; refresh the probe lane");
+                queued_lane = true;
+            }
+        }
+    }
+    if (queued_lane) {
+        {
+            std::lock_guard<std::mutex> lock(rebuild_mutex_);
+            if (!rebuild_stopping_ && rebuild_queue_.size() < 64) {
+                rebuild_queue_.push_back(std::move(request));
+            }
+        }
+        rebuild_cv_.notify_one();
     }
     rebuild_cv_.notify_one();
 }
@@ -1247,6 +1288,26 @@ void StandaloneProbeResourceProvider::processReimports(
                "failed: "
             << status.ToString();
         return;
+    }
+    // The remote-target import cache lives on the local probe Jetty and is
+    // keyed without a peer incarnation, so a peer that re-created its Jetty
+    // under a reused id keeps this side posting through a destroyed
+    // incarnation. Area re-import cannot reach that cache: detach it here so
+    // the next WR imports the target afresh.
+    for (const auto& path : paths) {
+        auto port = std::find_if(
+            ports_.begin(), ports_.end(), [&](const PortState& candidate) {
+                return candidate.config.local_nic == path.path.local_nic;
+            });
+        if (port == ports_.end() || !port->probe_jetty) continue;
+        const Status detach =
+            adapter_->invalidateTargetImports(port->probe_jetty);
+        if (!detach.ok()) {
+            LOG_EVERY_N(WARNING, 100)
+                << "UB standalone probe provider: target import detach failed "
+                   "for local_nic="
+                << path.path.local_nic << " status=" << detach.ToString();
+        }
     }
     status = refreshEdgesLocked();
     if (!status.ok()) {
@@ -1404,12 +1465,26 @@ void StandaloneProbeResourceProvider::retireProbeLane(const LaneKey& lane,
     {
         std::lock_guard<std::mutex> lock(rebuild_mutex_);
         if (rebuild_stopping_) return;
+        // A retire for the same lane already queued is the same request.
+        const bool duplicate = std::any_of(
+            rebuild_queue_.begin(), rebuild_queue_.end(),
+            [&](const RetireRequest& queued) {
+                return queued.lane.local_nic == lane.local_nic &&
+                       queued.generation == jetty_generation;
+            });
+        if (duplicate) return;
         if (rebuild_queue_.size() >= 64) {
-            LOG_EVERY_N(WARNING, 100)
+            // Dropping the newest request used to lose the retirement for
+            // good: the link manager marks the port pending and never
+            // re-reports, so the lane stayed down with no further escalation.
+            // Evict the oldest entry instead and keep this one; the link
+            // manager re-requests a dropped retirement (see
+            // ProbeLinkManager::pendingActions).
+            LOG_EVERY_N(ERROR, 100)
                 << "UB standalone probe provider: rebuild queue is full; "
-                   "dropping retire for local_nic="
+                   "evicting the oldest retire to keep local_nic="
                 << lane.local_nic;
-            return;
+            rebuild_queue_.erase(rebuild_queue_.begin());
         }
         rebuild_queue_.push_back(
             RetireRequest{lane, jetty_generation, error_epoch, path, reason});

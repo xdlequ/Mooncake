@@ -640,6 +640,10 @@ struct UbParams {
             config, "transports/ub/probe/area_reimport_threshold",
             parsed.probe.area_reimport_threshold,
             parsed.probe.area_reimport_threshold));
+        CHECK_STATUS(readNonNegative(
+            config, "transports/ub/probe/lane_retire_escalation_threshold",
+            parsed.probe.lane_retire_escalation_threshold,
+            parsed.probe.lane_retire_escalation_threshold));
         // stop_on_recovery and recover_success_threshold are fixed values in
         // W1: any other value is rejected instead of being silently ignored.
         CHECK_STATUS(readFixedBool(

@@ -114,10 +114,15 @@ void ProbeScheduler::run() {
             const auto stats = plm_.stats();
             LOG(INFO) << "UB probe link summary:"
                       << " lane_retire=" << stats.probe_lane_retire
+                      << " lane_retire_retry=" << stats.probe_lane_retire_retry
                       << " lane_rebuild=" << stats.probe_lane_rebuild
                       << " failure_path=" << stats.probe_failure_path
                       << " failure_lane=" << stats.probe_failure_lane
                       << " post_rejected=" << stats.probe_post_rejected
+                      << " post_rejected_generation="
+                      << stats.probe_post_rejected_generation
+                      << " post_rejected_area_epoch="
+                      << stats.probe_post_rejected_area_epoch
                       << " post_unknown=" << stats.probe_post_unknown
                       << " area_config_error=" << stats.probe_area_config_error
                       << " success=" << stats.probe_success;
@@ -172,6 +177,24 @@ void ProbeScheduler::postOne(const ProbeAction& action, uint64_t now_ns) {
     size_t posted = 0;
     ProbePostOutcome outcome = ProbePostOutcome::kUnknown;
     const auto started = std::chrono::steady_clock::now();
+    // Which native objects this WRITE actually uses. Without it a persistent
+    // URMA_CR_LOC_ACCESS_ERR cannot be told apart from a stale remote-target
+    // import, a stale area import or a stale local Jetty, because the peer
+    // descriptor epoch alone does not name the object the driver rejected.
+    LOG_EVERY_N(INFO, 200)
+        << "UB probe write resources: local_nic=" << action.local_nic
+        << " peer=" << action.peer.segment_id
+        << " remote_nic=" << action.version.path.remote_nic
+        << " local_jetty=" << (action.probe_jetty ? action.probe_jetty->id() : 0)
+        << " jetty_gen=" << action.jetty_generation
+        << " remote_jetty_id=" << action.remote_jetty.id
+        << " remote_jetty_eid=" << action.remote_jetty.eid
+        << " remote_jetty_uasid=" << action.remote_jetty.uasid
+        << " remote_jetty_token=" << action.remote_jetty.token
+        << " area_epoch=" << action.area_epoch
+        << " area_address=0x" << std::hex << action.area_address << std::dec
+        << " source_address=0x" << std::hex << action.source_address
+        << std::dec;
     // The poster owns the acceptance decision (F5): a provider error without a
     // failing-WR position is Unknown, not Rejected.
     const Status status = poster_.post(target, request, posted, outcome);

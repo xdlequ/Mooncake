@@ -369,6 +369,12 @@ class ProbeLinkManager final : public ProbeAvailabilitySink {
         std::unordered_map<uint64_t, uint64_t> slots;
         bool handle_valid{true};
         uint64_t broken_since_ns{0};
+        // Next time the retirement of this port is re-reported to the
+        // provider. A retirement can be dropped on the provider side (queue
+        // eviction, stale generation, rebuild refused), and this port is
+        // skipped by scheduling while handle_valid is false, so without a
+        // retry deadline the lane would stay down forever with no escalation.
+        uint64_t retire_retry_ns{0};
         size_t rr_cursor{0};
         // Deterministic round-robin order for this port.
         std::vector<PathVersion> paths;

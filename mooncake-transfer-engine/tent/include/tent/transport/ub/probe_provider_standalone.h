@@ -123,6 +123,11 @@ class StandaloneProbeResourceProvider final : public ProbeResourceProvider {
     // this the re-registration is refused instead of growing without limit.
     static constexpr size_t kMaxRetiredAreasPerPort = 8;
 
+    // Minimum spacing between two incarnation refreshes of one port: the
+    // transport can report a burst of replacements, and each refresh replaces
+    // the probe Jetty.
+    static constexpr uint64_t kIncarnationRefreshMinIntervalNs = 1'000'000'000ULL;
+
     StandaloneProbeResourceProvider(const StandaloneProbeResourceProvider&) =
         delete;
     StandaloneProbeResourceProvider& operator=(
@@ -190,15 +195,17 @@ class StandaloneProbeResourceProvider final : public ProbeResourceProvider {
     // (poller) thread.
     void requestAreaReimport(const PathVersion& path) override;
 
-    // Queues a re-registration of this node's own probe area page for
-    // `local_nic`. A peer that imported the previous registration keeps
-    // writing into it until it refreshes the descriptor, so the previous
-    // segment and page stay registered and are only released once the port is
-    // proven destroyed. The new registration gets a fresh descriptor and a
-    // bumped area_epoch, and the publication epoch is bumped so peers refresh
-    // on the next handshake. Runs on the maintenance thread; the caller (an
-    // RPC thread) never touches native resources.
-    void requestAreaReregistration(Topology::NicID local_nic);
+    // Queues a refresh of everything this port published to its peers after a
+    // peer incarnation advanced: the probe Jetty (peers cache a remote-target
+    // import against it) and the local probe area page (peers import it). The
+    // Jetty is replaced through the normal retire/rebuild path and the area is
+    // re-registered with a fresh descriptor and a bumped area_epoch, so a peer
+    // that re-handshakes cannot keep writing through a binding from the
+    // previous incarnation. A peer that has not refreshed yet still writes
+    // through its old import, so replaced area registrations and their pages
+    // stay alive until the port is proven destroyed. Runs on the maintenance
+    // thread; the caller (an RPC thread) never touches native resources.
+    void requestIncarnationRefresh(Topology::NicID local_nic);
 
     // Unresolved responsibility handoff. References stay quarantined until
     // shutdown; retired pages are unregistered only after both the quarantine
@@ -326,6 +333,10 @@ class StandaloneProbeResourceProvider final : public ProbeResourceProvider {
         void* area_memory{nullptr};
         size_t area_size{0};
         uint64_t area_epoch{0};
+        // Last time an incarnation refresh was queued for this port; the
+        // transport can report a burst of replacements, and each refresh
+        // replaces the probe Jetty, so the requests are rate limited.
+        uint64_t last_incarnation_refresh_ns{0};
     };
 
     struct RetireRequest {

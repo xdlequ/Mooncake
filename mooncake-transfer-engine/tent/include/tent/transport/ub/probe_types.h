@@ -379,6 +379,14 @@ struct ProbeParams {
     // WRITE forever: the lane is retired only once and the directory reuses an
     // import whose descriptor hex never changes. 0 disables the escalation.
     uint32_t area_reimport_threshold{3};
+    // Consecutive probe LOCAL_ACCESS_ERROR / MEMORY_ERROR completions on one
+    // path after which the *local* lane is retired again, so the replacement
+    // Jetty starts with an empty remote-target import cache. Re-importing the
+    // remote area cannot repair a cached urma target-jetty import that is bound
+    // to a previous peer incarnation, and the first retirement happens only
+    // once, so without this the path retries at a fixed cadence forever.
+    // 0 disables the escalation.
+    uint32_t lane_retire_escalation_threshold{8};
     // F8: consecutive retryable post rejections after which the verification
     // obligation is abandoned explicitly (and counted) instead of silently
     // dropped.
@@ -517,6 +525,14 @@ struct ProbeStats {
     uint64_t probe_failure_path{0};
     uint64_t probe_failure_lane{0};
     uint64_t probe_lane_retire{0};
+    // Retirement re-reports for a port that is still waiting for a replacement
+    // handle. Non-zero means a retirement was dropped or refused somewhere in
+    // the retire -> rebuild chain.
+    uint64_t probe_lane_retire_retry{0};
+    // beginPost rejections caused by a handle/edge change between scheduling
+    // and posting; non-zero means probe WRs are being dropped silently.
+    uint64_t probe_post_rejected_generation{0};
+    uint64_t probe_post_rejected_area_epoch{0};
     uint64_t probe_lane_rebuild{0};
     uint64_t probe_timeout_unknown{0};
     // D2: a deadline passed while the native post was still inside the

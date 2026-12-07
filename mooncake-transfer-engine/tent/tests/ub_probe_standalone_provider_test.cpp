@@ -510,7 +510,7 @@ TEST(UbProbeStandaloneProviderTest,
     const uint64_t old_publication_epoch = provider.publicationEpoch();
     EXPECT_EQ(adapter->liveLocalSegmentCount(), 2U);
 
-    provider.requestAreaReregistration(0);
+    provider.requestIncarnationRefresh(0);
     // The re-registration runs on the provider's own thread.
     for (int attempt = 0; attempt < 200 && provider.retiredAreaCount() == 0;
          ++attempt) {

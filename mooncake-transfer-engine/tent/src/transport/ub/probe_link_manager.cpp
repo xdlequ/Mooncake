@@ -462,22 +462,51 @@ ProbeAction ProbeLinkManager::makeActionLocked(
 
 std::vector<ProbeAction> ProbeLinkManager::pendingActions(uint64_t now_ns) {
     std::vector<ProbeAction> actions;
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (!initialized_ || !accepting_.load()) return actions;
-    const uint64_t now = normalizedNow(now_ns);
+    Effects retry_effects;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!initialized_ || !accepting_.load()) return actions;
+        const uint64_t now = normalizedNow(now_ns);
 
-    for (auto& [local_nic, port] : ports_) {
-        if (!port.handle_valid) {
-            for (const auto& version : port.paths) {
-                auto runtime = paths_.find(version);
-                if (runtime != paths_.end() &&
-                    dueLocked(version, runtime->second, now)) {
-                    ++stats_.probe_skipped_broken;
-                    break;
+        for (auto& [local_nic, port] : ports_) {
+            if (!port.handle_valid) {
+                for (const auto& version : port.paths) {
+                    auto runtime = paths_.find(version);
+                    if (runtime != paths_.end() &&
+                        dueLocked(version, runtime->second, now)) {
+                        ++stats_.probe_skipped_broken;
+                        break;
+                    }
                 }
+                // Still waiting for the replacement handle: re-report the
+                // retirement. The provider may have dropped it (queue
+                // eviction), refused it (retired-generation cap) or ignored
+                // it as stale, and this port is otherwise never scheduled
+                // again, so a dropped retirement used to stall forever.
+                if (port.retire_retry_ns != 0 && now >= port.retire_retry_ns) {
+                    port.retire_retry_ns = now + params_.intervalNs();
+                    retry_effects.retire_lane = true;
+                    retry_effects.lane = LaneKey{
+                        port.supply.local_nic,
+                        port.supply.probe_jetty ? port.supply.probe_jetty->id()
+                                                : 0,
+                        port.generation};
+                    retry_effects.generation = port.generation;
+                    retry_effects.error_epoch = lane_error_epoch_;
+                    retry_effects.path = port.paths.empty()
+                                             ? PathVersion{}
+                                             : port.paths.front();
+                    retry_effects.reason = Status::InternalError(
+                        "probe lane retire retry: no replacement handle yet");
+                    ++stats_.probe_lane_retire_retry;
+                    LOG_EVERY_N(WARNING, 100)
+                        << "UB probe lane retire retry: local_nic="
+                        << port.supply.local_nic << " jetty_gen="
+                        << port.generation << " retry_total="
+                        << stats_.probe_lane_retire_retry;
+                }
+                continue;
             }
-            continue;
-        }
         // The port admits up to max_inflight_per_port concurrent probe WRs;
         // each path is still single-flight (inflight_seq). An unknown-
         // responsibility window consumes one slot until it resolves or a lane
@@ -549,7 +578,10 @@ std::vector<ProbeAction> ProbeLinkManager::pendingActions(uint64_t now_ns) {
             actions.push_back(std::move(action));
             --remaining;
         }
+        }
     }
+    // Emitted outside the PLM mutex (design §14.1-6).
+    if (retry_effects.retire_lane) emitEffects(retry_effects);
     return actions;
 }
 
@@ -572,13 +604,30 @@ std::shared_ptr<ProbeRecord> ProbeLinkManager::beginPost(
         port->slots.size() >= params_.max_inflight_per_port) {
         return nullptr;
     }
-    if (port->generation != action.jetty_generation) return nullptr;
+    if (port->generation != action.jetty_generation) {
+        // A generation mismatch means the action was built against a handle
+        // that has since been replaced. Silent returns here used to make a
+        // stalled port indistinguishable from an idle one.
+        ++stats_.probe_post_rejected_generation;
+        LOG_EVERY_N(WARNING, 100)
+            << "UB probe post rejected: local_nic=" << action.local_nic
+            << " action_jetty_gen=" << action.jetty_generation
+            << " port_jetty_gen=" << port->generation;
+        return nullptr;
+    }
 
     const PathVersion& version = action.version;
     PathRuntime* runtime = findPathLocked(version);
     ProbeEdgeSupply* edge = findEdgeLocked(version);
     if (runtime == nullptr || edge == nullptr) return nullptr;
-    if (edge->area_epoch != action.area_epoch) return nullptr;
+    if (edge->area_epoch != action.area_epoch) {
+        ++stats_.probe_post_rejected_area_epoch;
+        LOG_EVERY_N(WARNING, 100)
+            << "UB probe post rejected: " << pathText(version)
+            << " action_area_epoch=" << action.area_epoch
+            << " edge_area_epoch=" << edge->area_epoch;
+        return nullptr;
+    }
     if (action.test) {
         if (!testSchedulableLocked(*runtime, now)) return nullptr;
     } else if (!schedulableLocked(version, *runtime, now)) {
@@ -825,9 +874,16 @@ uint64_t ProbeLinkManager::nextDeadline(uint64_t now_ns) const {
         if (record->deadline_ns != 0) consider(record->deadline_ns);
     }
     for (const auto& [local_nic, port] : ports_) {
-        if (!port.handle_valid || port.slots.size() >=
-                                      params_.max_inflight_per_port)
+        if (!port.handle_valid) {
+            // A port waiting for its replacement handle still has to wake the
+            // scheduler, otherwise the retire retry never fires and the
+            // scheduler sleeps forever.
+            if (port.retire_retry_ns != 0) {
+                consider(std::max(port.retire_retry_ns, now));
+            }
             continue;
+        }
+        if (port.slots.size() >= params_.max_inflight_per_port) continue;
         for (const auto& version : port.paths) {
             auto runtime = paths_.find(version);
             if (runtime == paths_.end()) continue;
@@ -1157,6 +1213,22 @@ void ProbeLinkManager::applyLocked(const Completion& completion,
                     laneRetireLocked(
                         port, now_ns, version,
                         Status::RdmaError("probe local access error"), effects);
+                } else if (params_.lane_retire_escalation_threshold != 0 &&
+                           runtime.consecutive_failures %
+                                   params_.lane_retire_escalation_threshold ==
+                               0) {
+                    // A re-imported remote area cannot repair a remote-target
+                    // import cached on the *local* Jetty: the cache lives on
+                    // the Jetty and is only dropped when the lane is replaced.
+                    // Retire again so the replacement Jetty imports the target
+                    // afresh. laneRetireLocked is a no-op while the port is
+                    // already retired, so this cannot storm.
+                    laneRetireLocked(
+                        port, now_ns, version,
+                        Status::RdmaError(
+                            "probe local access error persists after area "
+                            "re-import"),
+                        effects);
                 }
             } else {
                 runtime.next_probe_ns = now_ns + params_.intervalNs();
@@ -1224,6 +1296,17 @@ void ProbeLinkManager::applyLocked(const Completion& completion,
                 // the lane rebuild above cannot repair a remote area import
                 // that the directory keeps reusing.
                 effects.area_reimports.push_back(version);
+                if (params_.lane_retire_escalation_threshold != 0 &&
+                    runtime.consecutive_failures %
+                            params_.lane_retire_escalation_threshold ==
+                        0) {
+                    laneRetireLocked(
+                        port, now_ns, version,
+                        Status::InternalError(
+                            "probe area config error persists after area "
+                            "re-import"),
+                        effects);
+                }
             }
             return;
         case CompletionCategory::LOCAL_DEVICE_ERROR:
@@ -1806,6 +1889,7 @@ Status ProbeLinkManager::onContextAvailable(Topology::NicID local_nic,
         }
         port->handle_valid = true;
         port->broken_since_ns = 0;
+        port->retire_retry_ns = 0;
         size_t revived = 0;
         for (const auto& version : port->paths) {
             PathRuntime* runtime = findPathLocked(version);
@@ -1871,8 +1955,7 @@ void ProbeLinkManager::laneRetireLocked(PortRuntime& port, uint64_t now_ns,
                                         const PathVersion& path,
                                         const Status& reason,
                                         Effects& effects) {
-    if (port.handle_valid) {
-        // One report per real retirement; repeated reports are merged by the
+    if (port.handle_valid) {        // One report per real retirement; repeated reports are merged by the
         // receiver, and a second retire of a broken port is a no-op here.
         port.handle_valid = false;
         port.broken_since_ns = now_ns;
@@ -1886,12 +1969,17 @@ void ProbeLinkManager::laneRetireLocked(PortRuntime& port, uint64_t now_ns,
         effects.path = path;
         effects.reason = reason;
         ++stats_.probe_lane_retire;
-        LOG_EVERY_N(WARNING, 100)
-            << "UB probe lane retired: local_nic=" << port.supply.local_nic
+        // Every retirement is logged: a suppressed log made the retire counter
+        // and the visible evidence disagree (retire_total=1 in the log while
+        // the summary reported lane_retire=9), which hid repeat retirements.
+        LOG(WARNING) << "UB probe lane retired: local_nic=" << port.supply.local_nic
             << " jetty_gen=" << port.generation
             << " error_epoch=" << effects.error_epoch
             << " retire_total=" << stats_.probe_lane_retire
             << " reason=" << reason.ToString();
+        // The replacement handle may never arrive: the provider can refuse or
+        // drop the retirement. Schedule a re-report so the chain keeps moving.
+        port.retire_retry_ns = now_ns + params_.intervalNs();
     }
     markPortPendingLocked(port, PendingReason::kLaneRetired, now_ns);
 }
@@ -2107,6 +2195,8 @@ Status ProbeLinkManager::applyEventLocked(const ProbeEvent& event,
             port->slots.clear();
             port->handle_valid = true;
             port->broken_since_ns = 0;
+            // The replacement handle arrived: stop re-reporting the retirement.
+            port->retire_retry_ns = 0;
             clearPortPendingLocked(*port);
             // Continue from the previous health: an isolated path probes
             // immediately on the new handle, healthy paths stay quiet.

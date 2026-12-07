@@ -961,8 +961,106 @@ TEST(UbProbeLinkManagerTest, PersistentLocalAccessErrorRequestsAreaReimport) {
         clock.now()));
     ASSERT_EQ(reports.area_reimports.size(), 1U);
     EXPECT_EQ(reports.area_reimports.front(), version);
-    // The escalation never adds a second lane retire.
+    // Below the escalation threshold the area re-import adds no lane retire.
     EXPECT_EQ(plm.stats().probe_lane_retire, 1U);
+}
+
+TEST(UbProbeLinkManagerTest, PersistentLocalAccessErrorEscalatesToLaneRetire) {
+    TestClock clock;
+    auto params = defaultParams();
+    params.area_reimport_threshold = 2;
+    params.lane_retire_escalation_threshold = 4;
+    ProbeLinkManager plm(params, clock.clock());
+    RecordingReportSink reports;
+    plm.setReportSink(&reports);
+    auto graph = makeGraph({makePortSupply(0, 1)}, {makeEdgeSupply(0, 10, 0)});
+    ASSERT_TRUE(plm.initialize(graph).ok());
+
+    plm.onBusinessPathError(makeEvidence(0, 10, 0),
+                            BusinessErrorKind::kPathFault, clock.now());
+    uint64_t token_seq = 0;
+    uint64_t event_seq = 0;
+    auto fail_once = [&] {
+        auto posted = postNext(plm, token_seq, clock.now());
+        ASSERT_TRUE(posted.has_value());
+        plm.onPostResult(posted->record, ProbePostOutcome::kAccepted,
+                         clock.now());
+        ASSERT_TRUE(plm.onProbeCompletion(
+            makeCompletion(posted->token,
+                           CompletionCategory::LOCAL_ACCESS_ERROR),
+            clock.now()));
+    };
+    auto republish = [&](uint64_t generation) {
+        ProbeEvent event;
+        event.kind = ProbeEventKind::kProbeHandleReplaced;
+        event.local_nic = 0;
+        event.graph_epoch = plm.graphEpoch();
+        event.event_seq = ++event_seq;
+        event.port = makePortSupply(0, generation);
+        ASSERT_TRUE(plm.onPoolAvailabilityChange(event).ok());
+    };
+
+    fail_once();  // failures=1: the first retirement.
+    EXPECT_EQ(plm.stats().probe_lane_retire, 1U);
+    republish(2);
+    clock.advance(1000ULL * 1000 * 1000);
+    fail_once();  // failures=2: area re-import only.
+    EXPECT_EQ(plm.stats().probe_lane_retire, 1U);
+    clock.advance(1000ULL * 1000 * 1000);
+    fail_once();  // failures=3: nothing escalates yet.
+    EXPECT_EQ(plm.stats().probe_lane_retire, 1U);
+    clock.advance(1000ULL * 1000 * 1000);
+    fail_once();  // failures=4: re-import plus a second lane retire, because a
+                  // re-imported area cannot refresh the remote-target import
+                  // cached on the local Jetty.
+    EXPECT_EQ(plm.stats().probe_lane_retire, 2U);
+    EXPECT_GE(reports.area_reimports.size(), 2U);
+}
+
+TEST(UbProbeLinkManagerTest, DroppedLaneRetirementIsRetriedUntilTheHandleReturns) {
+    TestClock clock;
+    auto params = defaultParams();
+    ProbeLinkManager plm(params, clock.clock());
+    RecordingReportSink reports;
+    plm.setReportSink(&reports);
+    auto graph = makeGraph({makePortSupply(0, 1)}, {makeEdgeSupply(0, 10, 0)});
+    ASSERT_TRUE(plm.initialize(graph).ok());
+
+    plm.onBusinessPathError(makeEvidence(0, 10, 0),
+                            BusinessErrorKind::kPathFault, clock.now());
+    uint64_t token_seq = 0;
+    auto posted = postNext(plm, token_seq, clock.now());
+    ASSERT_TRUE(posted.has_value());
+    plm.onPostResult(posted->record, ProbePostOutcome::kAccepted, clock.now());
+    ASSERT_TRUE(plm.onProbeCompletion(
+        makeCompletion(posted->token, CompletionCategory::LOCAL_ACCESS_ERROR),
+        clock.now()));
+    ASSERT_EQ(reports.retire_calls.size(), 1U);
+
+    // The provider dropped or refused the retirement: no replacement handle
+    // ever arrives. The port must keep re-reporting it and the scheduler must
+    // keep waking up, otherwise the lane stays down with no escalation.
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        clock.advance(params.intervalNs());
+        EXPECT_FALSE(plm.nextDeadline(clock.now()) == 0U);
+        (void)plm.pendingActions(clock.now());
+    }
+    EXPECT_EQ(reports.retire_calls.size(), 4U);
+    EXPECT_EQ(plm.stats().probe_lane_retire_retry, 3U);
+    // A real retirement is still counted once.
+    EXPECT_EQ(plm.stats().probe_lane_retire, 1U);
+
+    // The replacement handle stops the retries.
+    ProbeEvent event;
+    event.kind = ProbeEventKind::kProbeHandleReplaced;
+    event.local_nic = 0;
+    event.graph_epoch = plm.graphEpoch();
+    event.event_seq = 1;
+    event.port = makePortSupply(0, 2);
+    ASSERT_TRUE(plm.onPoolAvailabilityChange(event).ok());
+    clock.advance(params.intervalNs());
+    (void)plm.pendingActions(clock.now());
+    EXPECT_EQ(reports.retire_calls.size(), 4U);
 }
 
 TEST(UbProbeLinkManagerTest, HandleReplacedPreservesBackoff) {

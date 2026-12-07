@@ -1065,6 +1065,30 @@ class RealJetty final : public Jetty {
             (void)urma_unimport_jetty(target);
         }
         targets_.clear();
+        for (auto* target : detached_targets_) {
+            (void)urma_unimport_jetty(target);
+        }
+        detached_targets_.clear();
+    }
+
+    // Detaches the cached remote-target imports without unimporting them.
+    //
+    // The cache key is {eid, id, uasid, token} and carries no peer
+    // incarnation, so a peer that re-creates its Jetty under a reused id makes
+    // this Jetty keep posting through an import of a destroyed incarnation:
+    // every WR then completes with URMA_CR_LOC_ACCESS_ERR while the area
+    // import, the descriptor and the edge all look correct. Forgetting the
+    // mapping forces the next post to import the target afresh.
+    //
+    // The detached imports are NOT unimported here: WRs already posted through
+    // them may still be in flight, and unimporting a referenced target is a
+    // use-after-free. They are released with the Jetty (close/cleanup).
+    void forgetTargets() noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (auto& [key, target] : targets_) {
+            detached_targets_.push_back(target);
+        }
+        targets_.clear();
     }
 
     // Unified retirement state machine (READY -> ERROR -> flush -> RESET).
@@ -1185,6 +1209,7 @@ class RealJetty final : public Jetty {
             std::shared_ptr<RealContext> context;
             std::shared_ptr<RealJfc> jfc;
             decltype(targets_) targets;
+            std::vector<urma_target_jetty_t*> detached;
         };
         static auto* retained = new std::vector<RetainedJetty>();
         static auto* retained_mutex = new std::mutex();
@@ -1192,7 +1217,7 @@ class RealJetty final : public Jetty {
             std::lock_guard<std::mutex> retained_lock(*retained_mutex);
             retained->push_back(RetainedJetty{
                 native_, remote_, std::move(context_), std::move(jfc_),
-                std::move(targets_)});
+                std::move(targets_), std::move(detached_targets_)});
         }
         native_ = nullptr;
         remote_ = nullptr;
@@ -1226,6 +1251,9 @@ class RealJetty final : public Jetty {
     bool needs_native_unbind_{false};
     bool reliable_message_{false};
     std::map<TargetKey, urma_target_jetty_t*> targets_;
+    // Imports detached by forgetTargets(): still referenced by in-flight WRs,
+    // so they are only unimported when the Jetty itself goes away.
+    std::vector<urma_target_jetty_t*> detached_targets_;
     uint32_t depth_ = 0;
     State state_ = State::CREATED;
     bool rm_mode_{false};
@@ -1941,6 +1969,16 @@ class RealUrmaAdapter final : public UrmaAdapter {
         auto real_jetty = std::dynamic_pointer_cast<RealJetty>(jetty);
         if (!real_jetty || !real_jetty->valid()) return invalidHandle("Jetty");
         return real_jetty->reset();
+    }
+
+    Status invalidateTargetImports(const JettyPtr& jetty) override {
+        auto real_jetty = std::dynamic_pointer_cast<RealJetty>(jetty);
+        if (!real_jetty) return invalidHandle("Jetty");
+        real_jetty->forgetTargets();
+        LOG_EVERY_N(INFO, 100)
+            << "UB adapter: detached cached remote-target imports of jetty "
+            << real_jetty->id();
+        return Status::OK();
     }
 
     Status quiesceJetty(const JettyPtr& jetty, uint32_t timeout_ms,
