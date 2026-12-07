@@ -112,6 +112,8 @@ void ProbeScheduler::run() {
             scanned_at - last_link_summary_ns_ >= 30'000'000'000ULL) {
             last_link_summary_ns_ = scanned_at;
             const auto stats = plm_.stats();
+            const ProbeSupplyStats supply =
+                supply_stats_ ? supply_stats_() : ProbeSupplyStats{};
             LOG(INFO) << "UB probe link summary:"
                       << " lane_retire=" << stats.probe_lane_retire
                       << " lane_retire_retry=" << stats.probe_lane_retire_retry
@@ -125,7 +127,22 @@ void ProbeScheduler::run() {
                       << stats.probe_post_rejected_area_epoch
                       << " post_unknown=" << stats.probe_post_unknown
                       << " area_config_error=" << stats.probe_area_config_error
-                      << " success=" << stats.probe_success;
+                      << " success=" << stats.probe_success
+                      << " evidence_unmapped=" << stats.probe_evidence_unmapped
+                      << " anchor_advanced=" << stats.probe_anchor_advanced
+                      << " area_republished=" << supply.probe_area_republished
+                      << " area_reregistration_failed="
+                      << supply.probe_area_reregistration_failed
+                      << " area_reregistration_refused="
+                      << supply.probe_area_reregistration_refused
+                      << " incarnation_refresh_throttled="
+                      << supply.probe_incarnation_refresh_throttled
+                      << " incarnation_refresh_dropped="
+                      << supply.probe_incarnation_refresh_dropped
+                      << " retired_areas=" << supply.probe_retired_area_count
+                      << " handshake_refresh_failed="
+                      << supply.probe_handshake_refresh_failed
+                      << " anchor_stale=" << supply.probe_anchor_stale;
         }
 
         uint64_t deadline = 0;

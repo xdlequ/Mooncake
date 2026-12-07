@@ -1561,9 +1561,22 @@ std::optional<PathVersion> ProbeLinkManager::resolveVersionLocked(
         if (anchor == 0 || anchor == endpoint_generation) {
             return version;
         }
-        // L-7: an unmappable fault is attributed to the rail's current
-        // version anyway, so a real fault is never lost; a success, however,
-        // must not promote a path version it does not belong to.
+        if (endpoint_generation > anchor) {
+            // L-7: the anchor lags behind the business endpoint, not the other
+            // way round. Evidence that carries a newer generation belongs to
+            // this path version, so the anchor follows the evidence instead of
+            // dropping every later piece of evidence forever.
+            edge->second.endpoint_generation = endpoint_generation;
+            ++stats_.probe_anchor_advanced;
+            LOG_EVERY_N(INFO, 100)
+                << "UB probe path anchor advanced: " << pathText(version)
+                << " anchor=" << anchor << " evidence=" << endpoint_generation;
+            return version;
+        }
+        // L-7: evidence older than the anchor belongs to a retired incarnation.
+        // An unmappable fault is attributed to the rail's current version
+        // anyway, so a real fault is never lost; a success, however, must not
+        // promote a path version it does not belong to.
         LOG_EVERY_N(WARNING, 100)
             << "UB probe business evidence generation does not map: "
             << pathText(version) << " anchor=" << anchor
@@ -1582,24 +1595,21 @@ std::optional<PathVersion> ProbeLinkManager::resolveVersionLocked(
     bool found = false;
     std::optional<PathVersion> resolved;
     for (const auto& [version, runtime] : paths_) {
+        (void)runtime;
         if (version.path.local_nic != key.local_nic) continue;
         if (version.path.segment_id != key.segment_id) continue;
         if (version.path.remote_nic != key.remote_nic) continue;
         found = true;
-        auto edge = edges_.find(version);
-        if (edge == edges_.end()) continue;
-        const uint64_t anchor = edge->second.endpoint_generation;
-        if (anchor == 0 || anchor == endpoint_generation) {
-            resolved = version;
-            break;
+        const bool has_edge = edges_.find(version) != edges_.end();
+        auto one = resolveOne(version);
+        if (!one) {
+            // A row without an edge cannot name a version, so the scan
+            // continues; stale evidence must not fall through to another row
+            // of the same rail.
+            if (has_edge && require_matching_generation) return std::nullopt;
+            continue;
         }
-        LOG_EVERY_N(WARNING, 100)
-            << "UB probe business evidence generation does not map: "
-            << pathText(version) << " anchor=" << anchor
-            << " evidence=" << endpoint_generation;
-        ++stats_.probe_evidence_unmapped;
-        if (require_matching_generation) return std::nullopt;
-        resolved = version;
+        resolved = *one;
         break;
     }
     if (!found) {

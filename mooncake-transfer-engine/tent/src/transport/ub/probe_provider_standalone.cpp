@@ -1092,29 +1092,39 @@ void StandaloneProbeResourceProvider::requestAreaReimport(
 void StandaloneProbeResourceProvider::requestIncarnationRefresh(
     Topology::NicID local_nic) {
     if (local_nic < 0) return;
+    bool area_queue_full = false;
     {
         std::lock_guard<std::mutex> lock(reimport_mutex_);
         if (pending_area_reregistrations_.size() >= 256) {
-            LOG_EVERY_N(WARNING, 100)
-                << "UB standalone probe provider: incarnation refresh queue "
-                   "is full; dropping request for local_nic="
-                << local_nic;
-            return;
+            area_queue_full = true;
+        } else if (std::find(pending_area_reregistrations_.begin(),
+                             pending_area_reregistrations_.end(),
+                             local_nic) ==
+                   pending_area_reregistrations_.end()) {
+            pending_area_reregistrations_.push_back(local_nic);
         }
-        if (std::find(pending_area_reregistrations_.begin(),
-                      pending_area_reregistrations_.end(),
-                      local_nic) != pending_area_reregistrations_.end()) {
-            return;
-        }
-        pending_area_reregistrations_.push_back(local_nic);
+    }
+    // The lane pass alone cannot repair what a peer cached against the probe
+    // Jetty, so it is queued through the proven retire path as well. Its queue
+    // space is checked before the throttle window is consumed: a request that
+    // cannot be queued must not delay the next real one.
+    bool lane_queue_has_room = false;
+    {
+        std::lock_guard<std::mutex> lock(rebuild_mutex_);
+        lane_queue_has_room = !rebuild_stopping_ && rebuild_queue_.size() < 64;
     }
 
-    // The area pass alone cannot repair what a peer cached against the probe
-    // Jetty, so queue a lane rebuild through the proven retire path as well.
     RetireRequest request;
     bool queued_lane = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (area_queue_full) {
+            ++stats_.probe_incarnation_refresh_dropped;
+            LOG_EVERY_N(WARNING, 100)
+                << "UB standalone probe provider: incarnation refresh queue "
+                   "is full; dropping request for local_nic="
+                << local_nic;
+        }
         if (initialized_ && !shut_down_) {
             auto port = std::find_if(
                 ports_.begin(), ports_.end(),
@@ -1123,20 +1133,26 @@ void StandaloneProbeResourceProvider::requestIncarnationRefresh(
                 });
             const uint64_t now = steadyNowNs();
             if (port != ports_.end() && port->probe_jetty &&
-                port->lifecycle == PortLifecycle::kActive &&
-                (port->last_incarnation_refresh_ns == 0 ||
-                 now - port->last_incarnation_refresh_ns >=
-                     kIncarnationRefreshMinIntervalNs)) {
-                port->last_incarnation_refresh_ns = now;
-                request.lane = LaneKey{local_nic, port->probe_jetty->id(),
-                                       port->config.generation};
-                request.generation = port->config.generation;
-                request.error_epoch = 0;
-                request.path = PathVersion{};
-                request.path.path.local_nic = local_nic;
-                request.reason = Status::InternalError(
-                    "peer incarnation advanced; refresh the probe lane");
-                queued_lane = true;
+                port->lifecycle == PortLifecycle::kActive) {
+                if (port->last_incarnation_refresh_ns != 0 &&
+                    now - port->last_incarnation_refresh_ns <
+                        kIncarnationRefreshMinIntervalNs) {
+                    ++stats_.probe_incarnation_refresh_throttled;
+                } else if (!lane_queue_has_room) {
+                    ++stats_.probe_incarnation_refresh_dropped;
+                } else {
+                    port->last_incarnation_refresh_ns = now;
+                    request.lane =
+                        LaneKey{local_nic, port->probe_jetty->id(),
+                                port->config.generation};
+                    request.generation = port->config.generation;
+                    request.error_epoch = 0;
+                    request.path = PathVersion{};
+                    request.path.path.local_nic = local_nic;
+                    request.reason = Status::InternalError(
+                        "peer incarnation advanced; refresh the probe lane");
+                    queued_lane = true;
+                }
             }
         }
     }
@@ -1157,6 +1173,7 @@ void StandaloneProbeResourceProvider::processAreaReregistrations(
     for (const auto local_nic : nics) {
         uint64_t publication_epoch = 0;
         std::function<void(uint64_t)> publication_changed;
+        Status failure;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             SnapshotUpdate snapshot_update{this};
@@ -1175,14 +1192,23 @@ void StandaloneProbeResourceProvider::processAreaReregistrations(
             }
             const Status status = reregisterAreaLocked(*port);
             if (!status.ok()) {
+                ++stats_.probe_area_reregistration_failed;
                 LOG_EVERY_N(ERROR, 100)
                     << "UB probe: local area re-registration failed: "
                        "local_nic="
                     << local_nic << " status=" << status.ToString();
-                continue;
+                failure = status;
+            } else {
+                publication_epoch = publication_epoch_;
+                publication_changed = publication_changed_;
             }
-            publication_epoch = publication_epoch_;
-            publication_changed = publication_changed_;
+        }
+        if (!failure.ok()) {
+            // A port whose area publication cannot be refreshed must not keep
+            // advertising a descriptor its peers cannot import: escalate to a
+            // lane rebuild instead of failing silently.
+            escalateAreaRefreshFailure(local_nic, failure);
+            continue;
         }
         if (publication_epoch != 0 && publication_changed) {
             publication_changed(publication_epoch);
@@ -1190,16 +1216,79 @@ void StandaloneProbeResourceProvider::processAreaReregistrations(
     }
 }
 
+void StandaloneProbeResourceProvider::escalateAreaRefreshFailure(
+    Topology::NicID local_nic, const Status& cause) {
+    RetireRequest request;
+    bool queued = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto port = std::find_if(
+            ports_.begin(), ports_.end(), [&](const PortState& candidate) {
+                return candidate.config.local_nic == local_nic;
+            });
+        if (port != ports_.end() && port->probe_jetty &&
+            port->lifecycle == PortLifecycle::kActive) {
+            request.lane = LaneKey{local_nic, port->probe_jetty->id(),
+                                   port->config.generation};
+            request.generation = port->config.generation;
+            request.error_epoch = 0;
+            request.path = PathVersion{};
+            request.path.path.local_nic = local_nic;
+            request.reason = cause;
+            queued = true;
+        }
+    }
+    if (!queued) return;
+    {
+        std::lock_guard<std::mutex> lock(rebuild_mutex_);
+        if (rebuild_stopping_ || rebuild_queue_.size() >= 64) return;
+        rebuild_queue_.push_back(std::move(request));
+    }
+    rebuild_cv_.notify_one();
+    LOG_EVERY_N(ERROR, 100)
+        << "UB probe: local area publication could not be refreshed for "
+           "local_nic="
+        << local_nic << " (" << cause.ToString()
+        << "); queued a probe lane rebuild";
+}
+
 Status StandaloneProbeResourceProvider::reregisterAreaLocked(PortState& port) {
-    if (port.lifecycle != PortLifecycle::kActive || !port.area_segment ||
+    if (port.lifecycle != PortLifecycle::kActive ||
         port.area_memory == nullptr) {
         return Status::InvalidArgument("probe port has no local area page");
     }
+
+    const uint64_t old_epoch = port.area_epoch;
+    const uint64_t next_epoch = std::max(old_epoch, port.config.generation) + 1;
+    if (port.area_segment && port.area_segment->valid() &&
+        !port.area_seg_unregistered) {
+        // In-place re-publication. The registration itself is still valid: a
+        // probe Jetty rebuild keeps the Context and never touches the area
+        // page, so nothing local has to change. Publishing the same descriptor
+        // with a bumped area_epoch is what makes a peer drop its cached import
+        // - the peer directory re-imports whenever the epoch moves. No page is
+        // allocated, no segment is registered and no retired area is produced,
+        // so a burst of incumbent replacements can never exhaust the
+        // retired-area budget and deadlock the refresh.
+        port.area_epoch = next_epoch;
+        bumpPublicationEpochLocked();
+        ++stats_.probe_area_republished;
+        LOG(INFO) << "UB probe: re-published local probe area in place: "
+                     "local_nic="
+                  << port.config.local_nic << " area_epoch=" << old_epoch
+                  << " -> " << port.area_epoch;
+        return Status::OK();
+    }
+
+    // The current registration is gone, so a replacement page is the only way
+    // to publish a writable area again. Replaced registrations are never
+    // released while the port lives, so this path stays budgeted.
     size_t retired_for_port = 0;
     for (const auto& area : retired_areas_) {
         if (area.local_nic == port.config.local_nic) ++retired_for_port;
     }
     if (retired_for_port >= kMaxRetiredAreasPerPort) {
+        ++stats_.probe_area_reregistration_refused;
         return Status::TooManyRequests("probe retired area limit");
     }
 
@@ -1227,7 +1316,6 @@ Status StandaloneProbeResourceProvider::reregisterAreaLocked(PortState& port) {
                            : status;
     }
 
-    const uint64_t old_epoch = port.area_epoch;
     // A peer that has not refreshed yet still writes through its import of the
     // previous registration, so both the segment and its page stay alive until
     // the port is proven destroyed (INV-1).
@@ -1237,7 +1325,7 @@ Status StandaloneProbeResourceProvider::reregisterAreaLocked(PortState& port) {
     port.area_segment = std::move(segment);
     port.area_memory = memory;
     port.area_size = page;
-    port.area_epoch = std::max(old_epoch, port.config.generation) + 1;
+    port.area_epoch = next_epoch;
     bumpPublicationEpochLocked();
     LOG(INFO) << "UB probe: re-registered local probe area: local_nic="
               << port.config.local_nic << " area_epoch=" << old_epoch << " -> "
@@ -1987,6 +2075,13 @@ size_t StandaloneProbeResourceProvider::retiredPageCount() const {
 size_t StandaloneProbeResourceProvider::retiredAreaCount() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return retired_areas_.size();
+}
+
+ProbeSupplyStats StandaloneProbeResourceProvider::supplyStats() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ProbeSupplyStats stats = stats_;
+    stats.probe_retired_area_count = retired_areas_.size();
+    return stats;
 }
 
 Status StandaloneProbeResourceProvider::shutdown() {

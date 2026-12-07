@@ -1534,6 +1534,26 @@ struct UbTransport::Impl {
             try {
                 probe_scheduler = std::make_unique<ub::ProbeScheduler>(
                     *probe_manager, *probe_poster);
+                auto* standalone_provider =
+                    dynamic_cast<ub::StandaloneProbeResourceProvider*>(
+                        probe_provider.get());
+                auto* connected_source = connected_probe_source.get();
+                probe_scheduler->setSupplyStatsSource(
+                    [standalone_provider, connected_source] {
+                        ub::ProbeSupplyStats merged;
+                        if (standalone_provider != nullptr) {
+                            merged = standalone_provider->supplyStats();
+                        }
+                        if (connected_source != nullptr) {
+                            const auto handshake =
+                                connected_source->supplyStats();
+                            merged.probe_handshake_refresh_failed =
+                                handshake.probe_handshake_refresh_failed;
+                            merged.probe_anchor_stale =
+                                handshake.probe_anchor_stale;
+                        }
+                        return merged;
+                    });
                 probe_scheduler->start();
             } catch (const std::exception& error) {
                 return failInstall(Status::InternalError(

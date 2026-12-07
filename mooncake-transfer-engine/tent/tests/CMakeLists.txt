@@ -907,6 +907,19 @@ if(USE_UB)
   add_test(NAME tent_ub_probe_handshake_test
            COMMAND tent_ub_probe_handshake_test)
 
+  # Handshake anchor degradation of ConnectedProbePeerSource: a published
+  # descriptor whose bootstrap keeps failing degrades its anchor to "unknown"
+  # while the edge survives. tent_link_group already carries the probe sources
+  # and the endpoint/identity-import code the source depends on through
+  # tent_xport_ub, so nothing is compiled in again here.
+  add_executable(tent_ub_probe_peer_source_test ub_probe_peer_source_test.cpp)
+  target_link_libraries(tent_ub_probe_peer_source_test
+                        PRIVATE tent_link_group gtest gtest_main)
+  target_include_directories(tent_ub_probe_peer_source_test
+                             PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+  add_test(NAME tent_ub_probe_peer_source_test
+           COMMAND tent_ub_probe_peer_source_test)
+
   # Probe poster over the RM adapter contract (P3): one-byte WRITE with a
   # per-WR remote target, no bind.
   add_executable(

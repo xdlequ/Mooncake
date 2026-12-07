@@ -397,23 +397,31 @@ TEST(UbProbeCampaignTest, GenerationMismatchFallsBackForFaultsOnly) {
     const PathVersion first{ProbePathKey{0, 10, 0}, 1, 1};
     const PathVersion second{ProbePathKey{0, 20, 1}, 1, 1};
 
-    // A fault whose generation does not map is still attributed to the rail's
-    // current version (L-7: never lose a fault), and it is counted.
+    // Evidence newer than the anchor means the anchor lagged behind the
+    // business endpoint: the evidence belongs to this path version, so it maps
+    // and the anchor follows it (L-7).
     plm.onBusinessPathError(makeEvidence(0, 10, 0, /*endpoint_generation=*/9),
                             BusinessErrorKind::kPathFault, clock.now());
     EXPECT_EQ(healthOf(plm, first).health, LinkHealth::kIsolated);
+    EXPECT_EQ(plm.stats().probe_anchor_advanced, 1U);
+    EXPECT_EQ(plm.stats().probe_evidence_unmapped, 0U);
+
+    // The same holds for a success: a newer generation must not be dropped
+    // forever, otherwise the probe side can never recover through business
+    // evidence.
+    plm.onBusinessPathSuccess(makeEvidence(0, 20, 1, 9), clock.now());
+    EXPECT_EQ(healthOf(plm, second).health, LinkHealth::kHealthy);
+    EXPECT_EQ(plm.stats().probe_anchor_advanced, 2U);
+
+    // Evidence older than the anchor belongs to a retired incarnation: a
+    // success must not promote a version it does not belong to.
+    plm.onBusinessPathSuccess(makeEvidence(0, 20, 1, 5), clock.now());
     EXPECT_EQ(plm.stats().probe_evidence_unmapped, 1U);
 
-    // A success with a mismatched generation must not promote a version it does
-    // not belong to.
-    plm.onBusinessPathSuccess(makeEvidence(0, 20, 1, 9), clock.now());
-    EXPECT_EQ(healthOf(plm, second).health, LinkHealth::kEligibleUnverified);
-    EXPECT_EQ(plm.stats().probe_evidence_unmapped, 2U);
-
     // Matching evidence is accepted normally.
-    plm.onBusinessPathSuccess(makeEvidence(0, 20, 1, 7), clock.now());
+    plm.onBusinessPathSuccess(makeEvidence(0, 20, 1, 9), clock.now());
     EXPECT_EQ(healthOf(plm, second).health, LinkHealth::kHealthy);
-    EXPECT_EQ(plm.stats().probe_evidence_unmapped, 2U);
+    EXPECT_EQ(plm.stats().probe_evidence_unmapped, 1U);
 }
 
 TEST(UbProbeCampaignTest, PortRevokedWaitsForReplacementWithoutReporting) {

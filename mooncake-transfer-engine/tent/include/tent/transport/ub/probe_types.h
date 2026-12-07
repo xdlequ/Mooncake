@@ -618,6 +618,31 @@ struct ProbeStats {
     uint64_t business_path_not_in_graph{0};
     uint64_t business_path_health_blocked{0};
     uint64_t business_path_gate_blocked{0};
+    // Business success evidence that was newer than the path anchor: the
+    // anchor lagged behind the business endpoint, so it was advanced instead
+    // of dropping the evidence. A growing value means the probe side keeps
+    // publishing an anchor the business side has already moved past.
+    uint64_t probe_anchor_advanced{0};
+};
+
+// Supply-side counters (design §13.2). They belong to the components that
+// publish the probe graph - the resource provider and the peer descriptor
+// source - so they cannot live in ProbeStats, which is written under the
+// ProbeLinkManager mutex. The scheduler merges them into the periodic
+// "UB probe link summary" line through a stats source.
+struct ProbeSupplyStats {
+    // Local probe area publication.
+    uint64_t probe_area_republished{0};
+    uint64_t probe_area_reregistration_failed{0};
+    uint64_t probe_area_reregistration_refused{0};
+    uint64_t probe_incarnation_refresh_throttled{0};
+    uint64_t probe_incarnation_refresh_dropped{0};
+    // Current value, not a monotonic counter.
+    uint64_t probe_retired_area_count{0};
+    // Peer bootstrap handshake.
+    uint64_t probe_handshake_refresh_failed{0};
+    // Anchor published as "unknown" because the handshake kept failing.
+    uint64_t probe_anchor_stale{0};
 };
 
 }  // namespace ub

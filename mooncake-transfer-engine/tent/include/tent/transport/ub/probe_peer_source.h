@@ -52,6 +52,9 @@ class ConnectedProbePeerSource final : public ProbePeerDescriptorSource {
     void noteBusinessPathError(const ProbePathKey& key);
     Status snapshot(std::vector<ProbePeerDescriptor>& descriptors) override;
 
+    // Handshake-side counters for the periodic probe link summary.
+    [[nodiscard]] ProbeSupplyStats supplyStats() const;
+
    private:
     struct Path {
         std::weak_ptr<UbEndpoint> endpoint;
@@ -64,6 +67,10 @@ class ConnectedProbePeerSource final : public ProbePeerDescriptorSource {
         uint64_t topology_epoch{0};
         uint64_t next_refresh_ns{0};
         uint64_t retry_delay_ns{0};
+        // Consecutive bootstrap refreshes that did not produce a usable
+        // response. The published anchor is degraded to "unknown" once this
+        // reaches kAnchorDegradeFailures.
+        uint32_t refresh_failures{0};
         std::optional<ProbePeerDescriptor> descriptor;
         bool retain_for_recovery{false};
         bool fault_pending{false};
@@ -77,9 +84,10 @@ class ConnectedProbePeerSource final : public ProbePeerDescriptorSource {
     ProbeLinkManager* link_manager_{nullptr};
     ThreadedControlExecutor executor_{"ub-connected-probe"};
     std::atomic<bool> running_{false};
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
     std::map<ProbePathKey, Path> paths_;
     bool dirty_{false};
+    ProbeSupplyStats stats_;
 };
 
 class BootstrapProbePeerSource final : public ProbePeerDescriptorSource {

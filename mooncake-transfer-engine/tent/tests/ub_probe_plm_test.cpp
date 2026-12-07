@@ -347,6 +347,38 @@ TEST(UbProbeLinkManagerTest, StaleBusinessEvidenceDoesNotIsolateTheVersion) {
     EXPECT_EQ(plm.stats().business_evidence_stale, 1U);
 }
 
+TEST(UbProbeLinkManagerTest, NewerBusinessSuccessAdvancesThePathAnchor) {
+    TestClock clock;
+    ProbeLinkManager plm(defaultParams(), clock.clock());
+    auto edge = makeEdgeSupply(0, 10, 0);
+    edge.endpoint_generation = 7;
+    auto graph = makeGraph({makePortSupply(0, 1)}, {edge});
+    ASSERT_TRUE(plm.initialize(graph).ok());
+    const PathVersion version{ProbePathKey{0, 10, 0}, 1, 1};
+
+    // The anchor lags behind the business endpoint: a newer success belongs to
+    // this path version, so it maps and the anchor follows the evidence
+    // instead of dropping every later piece of evidence.
+    plm.onBusinessPathSuccess(makeEvidence(0, 10, 0, /*endpoint_generation=*/9),
+                              clock.now());
+    EXPECT_EQ(healthOf(plm, version).health, LinkHealth::kHealthy);
+    EXPECT_EQ(plm.stats().probe_anchor_advanced, 1U);
+    EXPECT_EQ(plm.stats().probe_evidence_unmapped, 0U);
+
+    // The advanced anchor is not a one-shot: later evidence at that generation
+    // maps without another advance.
+    plm.onBusinessPathSuccess(makeEvidence(0, 10, 0, /*endpoint_generation=*/9),
+                              clock.now());
+    EXPECT_EQ(plm.stats().probe_anchor_advanced, 1U);
+
+    // Evidence older than the advanced anchor belongs to a retired incarnation
+    // and must not isolate the version that is in service now.
+    plm.onBusinessPathError(makeEvidence(0, 10, 0, /*endpoint_generation=*/5),
+                            BusinessErrorKind::kPathFault, clock.now());
+    EXPECT_EQ(healthOf(plm, version).health, LinkHealth::kHealthy);
+    EXPECT_EQ(plm.stats().business_evidence_stale, 1U);
+}
+
 TEST(UbProbeLinkManagerTest, CompletionBeforePostReturnIsSettledOnce) {
     TestClock clock;
     ProbeLinkManager plm(defaultParams(), clock.clock());

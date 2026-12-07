@@ -198,13 +198,15 @@ class StandaloneProbeResourceProvider final : public ProbeResourceProvider {
     // Queues a refresh of everything this port published to its peers after a
     // peer incarnation advanced: the probe Jetty (peers cache a remote-target
     // import against it) and the local probe area page (peers import it). The
-    // Jetty is replaced through the normal retire/rebuild path and the area is
-    // re-registered with a fresh descriptor and a bumped area_epoch, so a peer
-    // that re-handshakes cannot keep writing through a binding from the
-    // previous incarnation. A peer that has not refreshed yet still writes
-    // through its old import, so replaced area registrations and their pages
-    // stay alive until the port is proven destroyed. Runs on the maintenance
-    // thread; the caller (an RPC thread) never touches native resources.
+    // Jetty is replaced through the normal retire/rebuild path. The area is
+    // re-published in place: the registration itself never became invalid (a
+    // rebuild keeps the probe Context and the area page), so the only thing a
+    // peer has to do is drop its cached import, and a bumped area_epoch is
+    // enough for that. Re-publishing in place allocates no page and registers
+    // no segment, so it consumes no retired-area budget and a burst of
+    // incumbent replacements can never deadlock the refresh. Runs on the
+    // maintenance thread; the caller (an RPC thread) never touches native
+    // resources.
     void requestIncarnationRefresh(Topology::NicID local_nic);
 
     // Unresolved responsibility handoff. References stay quarantined until
@@ -259,6 +261,8 @@ class StandaloneProbeResourceProvider final : public ProbeResourceProvider {
     [[nodiscard]] size_t retiredAreaCount() const;
     [[nodiscard]] uint64_t retireCalls() const;
     [[nodiscard]] bool initialized() const;
+    // Supply-side counters for the periodic probe link summary.
+    [[nodiscard]] ProbeSupplyStats supplyStats() const;
 
     // F1 close accounting. These are *current* values: a resource retained by
     // an incomplete shutdown is counted until a retry proves it released, so a
@@ -384,9 +388,17 @@ class StandaloneProbeResourceProvider final : public ProbeResourceProvider {
     // Re-registers the queued local probe area pages. Runs on the maintenance
     // thread.
     void processAreaReregistrations(const std::vector<Topology::NicID>& nics);
-    // Allocates and registers a replacement local area page for `port` and
-    // bumps its area_epoch. The previous registration is retained.
+    // Re-publishes the local probe area of `port` with a bumped area_epoch so
+    // peers drop their cached import. The registration is re-published in place
+    // while it is still valid; a replacement page is registered only when the
+    // current registration is gone, and that path is bounded by
+    // kMaxRetiredAreasPerPort.
     Status reregisterAreaLocked(PortState& port);
+    // Port-level escalation for a failed area refresh: queues a lane rebuild so
+    // the port gets a fresh Jetty and source page instead of silently keeping a
+    // publication no peer can import. Runs on the maintenance thread.
+    void escalateAreaRefreshFailure(Topology::NicID local_nic,
+                                    const Status& cause);
     void releaseProvenRetiredAreasLocked();
     Status refreshEdgesLocked();
     Status discoverLocked();
@@ -459,6 +471,8 @@ class StandaloneProbeResourceProvider final : public ProbeResourceProvider {
     uint64_t event_seq_{0};
     std::map<PathVersion, ProbeEdgeSupply> current_edges_;
     std::atomic<uint64_t> retire_calls_{0};
+    // Written under mutex_ and copied out by supplyStats().
+    ProbeSupplyStats stats_;
     uint64_t next_graph_epoch_{1};
     bool resources_ready_{false};
     bool initialized_{false};

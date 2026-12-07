@@ -33,6 +33,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <thread>
 
@@ -67,6 +68,13 @@ class ProbeScheduler {
 
     [[nodiscard]] bool running() const;
 
+    // Supply-side counters (provider + peer descriptor source) merged into the
+    // periodic link summary. Optional; without a source only the link-manager
+    // counters are printed. Must be set before start().
+    void setSupplyStatsSource(std::function<ProbeSupplyStats()> source) {
+        supply_stats_ = std::move(source);
+    }
+
    private:
     void run();
     void postOne(const ProbeAction& action, uint64_t now_ns);
@@ -75,6 +83,7 @@ class ProbeScheduler {
     ProbeLinkManager& plm_;
     ProbePoster& poster_;
     Clock clock_;
+    std::function<ProbeSupplyStats()> supply_stats_;
 
     mutable std::mutex mutex_;
     std::condition_variable wake_;

@@ -490,7 +490,7 @@ TEST(UbProbeStandaloneProviderTest,
 }
 
 TEST(UbProbeStandaloneProviderTest,
-     AreaReregistrationPublishesANewDescriptorAndRetainsTheOld) {
+     AreaRefreshRepublishesInPlaceAndNeverRetiresRegistrations) {
     auto adapter = std::make_shared<FakeUrmaAdapter>(fakeDevice());
     ASSERT_TRUE(adapter->initialize().ok());
     ContextPtr context;
@@ -511,21 +511,43 @@ TEST(UbProbeStandaloneProviderTest,
     EXPECT_EQ(adapter->liveLocalSegmentCount(), 2U);
 
     provider.requestIncarnationRefresh(0);
-    // The re-registration runs on the provider's own thread.
-    for (int attempt = 0; attempt < 200 && provider.retiredAreaCount() == 0;
+    // The refresh runs on the provider's own thread.
+    for (int attempt = 0;
+         attempt < 200 && provider.supplyStats().probe_area_republished == 0;
          ++attempt) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
-    ASSERT_EQ(provider.retiredAreaCount(), 1U);
+    ASSERT_EQ(provider.supplyStats().probe_area_republished, 1U);
 
     const auto after = provider.publication();
     ASSERT_EQ(after.ports.size(), 1U);
     EXPECT_EQ(after.ports[0].area_epoch, old_epoch + 1);
-    EXPECT_NE(after.ports[0].area_descriptor.hex, old_hex);
     EXPECT_GT(provider.publicationEpoch(), old_publication_epoch);
-    // The replaced registration stays registered: a peer that has not
-    // refreshed yet still writes through its import of it.
-    EXPECT_EQ(adapter->liveLocalSegmentCount(), 3U);
+    // The registration is re-published, not replaced: the epoch is what makes
+    // a peer drop its cached import, and no registration is retired.
+    EXPECT_EQ(after.ports[0].area_descriptor.hex, old_hex);
+    EXPECT_EQ(provider.retiredAreaCount(), 0U);
+    EXPECT_EQ(adapter->liveLocalSegmentCount(), 2U);
+
+    // A burst of incumbent replacements can no longer exhaust the retired-area
+    // budget: every refresh re-publishes the same registration in place.
+    uint64_t expected_epoch = old_epoch + 1;
+    for (int round = 0; round < 12; ++round) {
+        provider.requestIncarnationRefresh(0);
+        ++expected_epoch;
+        for (int attempt = 0; attempt < 200; ++attempt) {
+            const auto published = provider.publication();
+            if (!published.ports.empty() &&
+                published.ports[0].area_epoch >= expected_epoch) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        ASSERT_EQ(provider.publication().ports[0].area_epoch, expected_epoch);
+    }
+    EXPECT_EQ(provider.retiredAreaCount(), 0U);
+    EXPECT_EQ(provider.supplyStats().probe_area_reregistration_refused, 0U);
+    EXPECT_EQ(adapter->liveLocalSegmentCount(), 2U);
 
     graph = ProbeGraph{};
     ASSERT_TRUE(provider.shutdown().ok());

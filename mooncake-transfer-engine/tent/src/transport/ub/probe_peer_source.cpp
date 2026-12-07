@@ -14,6 +14,17 @@
 
 namespace mooncake::tent::ub {
 
+namespace {
+
+// Consecutive failed bootstrap refreshes after which the published anchor is
+// degraded to "unknown". A handshake that keeps failing keeps the previous
+// descriptor, and with it an anchor that may name an endpoint generation the
+// business side has already left; publishing anchor 0 restores the documented
+// "no anchor" fallback instead of dropping every piece of business evidence.
+constexpr uint32_t kAnchorDegradeFailures = 3;
+
+}  // namespace
+
 ConnectedProbePeerSource::ConnectedProbePeerSource(
     StandaloneProbeResourceProvider& provider, const ProbeParams& params,
     size_t max_paths, HandshakeRpc rpc)
@@ -135,6 +146,11 @@ Status ConnectedProbePeerSource::snapshot(
     return Status::OK();
 }
 
+ProbeSupplyStats ConnectedProbePeerSource::supplyStats() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return stats_;
+}
+
 void ConnectedProbePeerSource::refresh() {
     if (!running_.load(std::memory_order_acquire)) return;
     const uint64_t now = steadyNowNs();
@@ -191,8 +207,28 @@ void ConnectedProbePeerSource::refresh() {
                         std::min(std::max(base, path.retry_delay_ns * 2),
                                  params_.handshakeRefreshNs());
                     path.next_refresh_ns = finished + path.retry_delay_ns;
+                    ++path.refresh_failures;
+                    ++stats_.probe_handshake_refresh_failed;
+                    if (path.descriptor &&
+                        path.refresh_failures >= kAnchorDegradeFailures &&
+                        path.descriptor->endpoint_generation != 0) {
+                        // The descriptor is kept so the edge survives, but its
+                        // anchor may name an endpoint generation the business
+                        // side has already left. Publish "no anchor" instead of
+                        // pinning business evidence to a stale incarnation.
+                        path.descriptor->endpoint_generation = 0;
+                        ++stats_.probe_anchor_stale;
+                        dirty_ = true;
+                        LOG_EVERY_N(WARNING, 100)
+                            << "UB probe: peer bootstrap keeps failing for "
+                               "local_nic="
+                            << key.local_nic << " peer=" << key.segment_id
+                            << " remote_nic=" << key.remote_nic
+                            << "; published anchor degraded to unknown";
+                    }
                     continue;
                 }
+                path.refresh_failures = 0;
                 path.retry_delay_ns = 0;
                 path.next_refresh_ns = finished + params_.handshakeRefreshNs();
                 const auto port =
