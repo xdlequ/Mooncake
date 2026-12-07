@@ -2084,9 +2084,23 @@ Status ProbeLinkManager::applyEventLocked(const ProbeEvent& event,
 
             // Count only a replacement of a retired lane, not the initial
             // handle publication (the port starts handle_valid=true).
-            if (!port->handle_valid &&
-                event.port->jetty_generation != port->generation) {
+            const bool rebuilt = !port->handle_valid &&
+                                 event.port->jetty_generation != port->generation;
+            const uint64_t broken_for_ns =
+                port->broken_since_ns == 0 || now_ns <= port->broken_since_ns
+                    ? 0
+                    : now_ns - port->broken_since_ns;
+            if (rebuilt) {
                 ++stats_.probe_lane_rebuild;
+                // The retire side logs when the lane broke; without this the
+                // rebuild latency (retire -> new handle published) is not
+                // observable at all.
+                LOG(INFO) << "UB probe lane rebuild completed: local_nic="
+                          << event.port->local_nic << " generation "
+                          << port->generation << " -> "
+                          << event.port->jetty_generation
+                          << " broken_for_ms=" << broken_for_ns / 1'000'000
+                          << " rebuild_total=" << stats_.probe_lane_rebuild;
             }
             port->supply = *event.port;
             port->generation = event.port->jetty_generation;

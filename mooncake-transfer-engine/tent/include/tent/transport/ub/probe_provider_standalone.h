@@ -119,6 +119,10 @@ class StandaloneProbeResourceProvider final : public ProbeResourceProvider {
                                     ProbePeerDirectory* directory);
     ~StandaloneProbeResourceProvider() override;
 
+    // Bound on the replaced local area registrations kept alive per port. Past
+    // this the re-registration is refused instead of growing without limit.
+    static constexpr size_t kMaxRetiredAreasPerPort = 8;
+
     StandaloneProbeResourceProvider(const StandaloneProbeResourceProvider&) =
         delete;
     StandaloneProbeResourceProvider& operator=(
@@ -186,6 +190,16 @@ class StandaloneProbeResourceProvider final : public ProbeResourceProvider {
     // (poller) thread.
     void requestAreaReimport(const PathVersion& path) override;
 
+    // Queues a re-registration of this node's own probe area page for
+    // `local_nic`. A peer that imported the previous registration keeps
+    // writing into it until it refreshes the descriptor, so the previous
+    // segment and page stay registered and are only released once the port is
+    // proven destroyed. The new registration gets a fresh descriptor and a
+    // bumped area_epoch, and the publication epoch is bumped so peers refresh
+    // on the next handshake. Runs on the maintenance thread; the caller (an
+    // RPC thread) never touches native resources.
+    void requestAreaReregistration(Topology::NicID local_nic);
+
     // Unresolved responsibility handoff. References stay quarantined until
     // shutdown; retired pages are unregistered only after both the quarantine
     // and the retired-page list are released.
@@ -235,6 +249,7 @@ class StandaloneProbeResourceProvider final : public ProbeResourceProvider {
     [[nodiscard]] std::vector<LocalAreaView> localAreaViews() const;
     [[nodiscard]] size_t quarantineCount() const;
     [[nodiscard]] size_t retiredPageCount() const;
+    [[nodiscard]] size_t retiredAreaCount() const;
     [[nodiscard]] uint64_t retireCalls() const;
     [[nodiscard]] bool initialized() const;
 
@@ -331,6 +346,17 @@ class StandaloneProbeResourceProvider final : public ProbeResourceProvider {
         std::shared_ptr<RetirementProof> proof;
     };
 
+    // A replaced local probe area registration. Peers may still hold an import
+    // of it, so neither the segment nor its page is released until the owning
+    // port is proven destroyed.
+    struct RetiredArea {
+        LocalSegmentPtr segment;
+        void* memory{nullptr};
+        size_t size{0};
+        uint64_t area_epoch{0};
+        Topology::NicID local_nic{-1};
+    };
+
     struct SnapshotUpdate {
         const StandaloneProbeResourceProvider* owner;
         ~SnapshotUpdate() { owner->publishSnapshotLocked(); }
@@ -344,6 +370,13 @@ class StandaloneProbeResourceProvider final : public ProbeResourceProvider {
     // Invalidates the queued remote area imports in the directory and applies
     // the refreshed edge set. Runs on the maintenance thread.
     void processReimports(const std::vector<PathVersion>& paths);
+    // Re-registers the queued local probe area pages. Runs on the maintenance
+    // thread.
+    void processAreaReregistrations(const std::vector<Topology::NicID>& nics);
+    // Allocates and registers a replacement local area page for `port` and
+    // bumps its area_epoch. The previous registration is retained.
+    Status reregisterAreaLocked(PortState& port);
+    void releaseProvenRetiredAreasLocked();
     Status refreshEdgesLocked();
     Status discoverLocked();
     uint32_t probeDepth(const PortState& port) const;
@@ -385,6 +418,7 @@ class StandaloneProbeResourceProvider final : public ProbeResourceProvider {
     std::deque<RetireRequest> rebuild_queue_;
     std::mutex reimport_mutex_;
     std::vector<PathVersion> pending_reimports_;
+    std::vector<Topology::NicID> pending_area_reregistrations_;
     bool rebuild_stopping_{false};
     bool rebuild_active_{false};
     const std::shared_ptr<UrmaAdapter> adapter_;
@@ -406,6 +440,7 @@ class StandaloneProbeResourceProvider final : public ProbeResourceProvider {
     uint64_t publication_bump_ns_{0};
     std::vector<ProbeHandoff> quarantine_;
     std::vector<RetiredPage> retired_pages_;
+    std::vector<RetiredArea> retired_areas_;
     ProbeAvailabilitySink* availability_sink_{nullptr};
     std::function<void(uint64_t)> publication_changed_;
     ProbeCompletionSink completion_sink_;

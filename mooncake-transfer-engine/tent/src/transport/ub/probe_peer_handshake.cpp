@@ -128,10 +128,10 @@ Status HandshakeProbePeerDirectory::snapshotEdges(
         const auto& context = contexts_.at(descriptor.local_nic);
         auto existing = cache_.find(key);
         if (existing != cache_.end() &&
-            existing->second.descriptor_hex == descriptor.area_descriptor.hex) {
-            // Same probe page: reuse the import and refresh the volatile
-            // fields. An area_epoch bump on the same page is exactly the
-            // in-place refresh the design expects.
+            existing->second.descriptor_hex == descriptor.area_descriptor.hex &&
+            existing->second.area_epoch == descriptor.area_epoch) {
+            // Same probe page and same area epoch: reuse the import and refresh
+            // the volatile fields.
             ProbeEdgeSupply edge = existing->second.edge;
             edge.area_length = descriptor.area_length;
             edge.area_epoch = descriptor.area_epoch;
@@ -141,7 +141,8 @@ Status HandshakeProbePeerDirectory::snapshotEdges(
             edge.profile_gate_ok = descriptor.profile_gate_ok;
             edge.endpoint_generation = descriptor.endpoint_generation;
             next.emplace(key, CachedEdge{std::move(edge),
-                                         descriptor.area_descriptor.hex});
+                                         descriptor.area_descriptor.hex,
+                                         descriptor.area_epoch});
             continue;
         }
 
@@ -195,8 +196,9 @@ Status HandshakeProbePeerDirectory::snapshotEdges(
             retired.push_back(existing->second.edge.area_segment);
         }
         ++import_count_;
-        next.emplace(
-            key, CachedEdge{std::move(edge), descriptor.area_descriptor.hex});
+        next.emplace(key, CachedEdge{std::move(edge),
+                                     descriptor.area_descriptor.hex,
+                                     descriptor.area_epoch});
     }
 
     // Edges that disappeared from the peer snapshot lose their import.

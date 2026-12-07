@@ -570,13 +570,13 @@ struct UbTransport::Impl {
 
         // Build-capability gate for bonding devices (D-22). Opening a bonding
         // URMA device requires setting the bonding mode through
-        // urma_user_ctl(SET_BONDING_MODE), which only a TENT_UB_BONDP=ON build
-        // can do; without it RealUrmaAdapter::openContext() fails closed with
-        // NotImplemented, but only after urma_create_context() already ran.
-        // Reject the selection here instead, before any native resource
-        // exists, and name the rebuild flag. Applies to every runtime form:
-        // RC legacy and unpooled RM both select bonding devices when
-        // physical_only is off, and pooled RM never reaches here because it
+        // urma_user_ctl(SET_BONDING_MODE), which only a build carrying
+        // TENT_UB_HAS_BONDP can do; without it RealUrmaAdapter::openContext()
+        // fails closed with NotImplemented, but only after urma_create_context()
+        // already ran. Reject the selection here instead, before any native
+        // resource exists, and name what the build is missing. Applies to every
+        // runtime form: RC legacy and unpooled RM both select bonding devices
+        // when physical_only is off, and pooled RM never reaches here because it
         // requires physical-only selection.
         if (!ub::kBuildHasBondp) {
             for (const auto& [name, device] : by_topology_name) {
@@ -589,8 +589,11 @@ struct UbTransport::Impl {
                 return failInstall(Status::NotImplemented(
                     "bonding device " + device.native_device_name +
                     " is selected, but this build has no BONDP bonding "
-                    "control; rebuild with -DTENT_UB_BONDP=ON (requires "
-                    "liburma and urma_ubagg.h) or select a physical device" LOC_MARK));
+                    "control; it is enabled by default and needs liburma plus "
+                    "urma_ubagg.h at configure time (check the TENT_UB_BONDP "
+                    "configure message, and drop a stale cached "
+                    "TENT_UB_BONDP=OFF with cmake -UTENT_UB_BONDP), or select "
+                    "a physical device" LOC_MARK));
             }
         }
 
@@ -2335,6 +2338,7 @@ struct UbTransport::Impl {
         std::shared_ptr<ub::UbEndpoint> endpoint;
         auto status = endpoints->getOrCreate(key, context, endpoint);
         if (status.ok()) status = endpoint->bindRm(request, expected);
+        bool incumbent_replaced = false;
         if (!status.ok() && status.IsAlreadyExists()) {
             // The incumbent cannot be merged with this bootstrap (same
             // incarnation/different content, or a newer generation). Retire it
@@ -2357,6 +2361,21 @@ struct UbTransport::Impl {
             if (status.ok()) {
                 endpoint_bind_replace_ok.fetch_add(1,
                                                    std::memory_order_relaxed);
+            }
+            incumbent_replaced = true;
+        }
+        if (incumbent_replaced) {
+            // A new RM incarnation invalidates what this port published to the
+            // peer, including the probe area the peer imported: every probe
+            // WRITE through that import keeps failing with a local access
+            // error. Re-register the area (new descriptor, bumped area_epoch)
+            // so the peer re-imports on its next handshake. The request is
+            // queued and served on the provider maintenance thread; this RPC
+            // thread never touches native probe resources.
+            if (auto standalone =
+                    std::dynamic_pointer_cast<ub::StandaloneProbeResourceProvider>(
+                        probe_provider)) {
+                standalone->requestAreaReregistration(context->topologyId());
             }
         }
         if (status.ok()) {

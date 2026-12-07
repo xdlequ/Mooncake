@@ -356,6 +356,39 @@ TEST(UbProbeHandshakeTest, InvalidatedEdgeIsReimportedWithoutDescriptorChange) {
     EXPECT_TRUE(adapter->shutdown().ok());
 }
 
+TEST(UbProbeHandshakeTest, AreaEpochBumpForcesReimportOnTheSameDescriptor) {
+    auto adapter = std::make_shared<FakeUrmaAdapter>(fakeDevice());
+    ASSERT_TRUE(adapter->initialize().ok());
+    ContextPtr context;
+    ASSERT_TRUE(adapter->openContext(fakeDevice(), context).ok());
+
+    StubPeerSource source({makePeer(0, 42, 0)});
+    HandshakeProbePeerDirectory directory(adapter, {{0, context}}, &source);
+
+    std::vector<ProbeEdgeSupply> edges;
+    ASSERT_TRUE(directory.snapshotEdges(edges).ok());
+    ASSERT_EQ(edges.size(), 1U);
+    EXPECT_EQ(directory.importCount(), 1U);
+
+    // The peer re-registered its area: same descriptor bytes, new epoch. The
+    // cached import belongs to the previous registration and must not be
+    // reused.
+    auto bumped = makePeer(0, 42, 0);
+    bumped.area_epoch = 2;
+    source.set({bumped});
+
+    edges.clear();
+    ASSERT_TRUE(directory.snapshotEdges(edges).ok());
+    ASSERT_EQ(edges.size(), 1U);
+    EXPECT_EQ(edges[0].area_epoch, 2U);
+    EXPECT_EQ(directory.importCount(), 2U);
+    EXPECT_EQ(adapter->liveRemoteSegmentCount(), 1U);
+
+    ASSERT_TRUE(directory.shutdown().ok());
+    EXPECT_TRUE(adapter->closeContext(context).ok());
+    EXPECT_TRUE(adapter->shutdown().ok());
+}
+
 }  // namespace
 }  // namespace ub
 }  // namespace tent

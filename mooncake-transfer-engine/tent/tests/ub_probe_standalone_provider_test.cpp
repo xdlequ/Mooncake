@@ -489,6 +489,52 @@ TEST(UbProbeStandaloneProviderTest,
     EXPECT_TRUE(adapter->shutdown().ok());
 }
 
+TEST(UbProbeStandaloneProviderTest,
+     AreaReregistrationPublishesANewDescriptorAndRetainsTheOld) {
+    auto adapter = std::make_shared<FakeUrmaAdapter>(fakeDevice());
+    ASSERT_TRUE(adapter->initialize().ok());
+    ContextPtr context;
+    ASSERT_TRUE(adapter->openContext(fakeDevice(), context).ok());
+
+    StubPeerDirectory directory({makeEdge(0, 42, 0)});
+    StandaloneProbeResourceProvider provider(
+        adapter, makeProbeParams(),
+        {ProbeLocalPortConfig{0, context, nullptr, 1}}, &directory);
+    ProbeGraph graph;
+    ASSERT_TRUE(provider.snapshot(graph).ok());
+
+    const auto before = provider.publication();
+    ASSERT_EQ(before.ports.size(), 1U);
+    const std::string old_hex = before.ports[0].area_descriptor.hex;
+    const uint64_t old_epoch = before.ports[0].area_epoch;
+    const uint64_t old_publication_epoch = provider.publicationEpoch();
+    EXPECT_EQ(adapter->liveLocalSegmentCount(), 2U);
+
+    provider.requestAreaReregistration(0);
+    // The re-registration runs on the provider's own thread.
+    for (int attempt = 0; attempt < 200 && provider.retiredAreaCount() == 0;
+         ++attempt) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    ASSERT_EQ(provider.retiredAreaCount(), 1U);
+
+    const auto after = provider.publication();
+    ASSERT_EQ(after.ports.size(), 1U);
+    EXPECT_EQ(after.ports[0].area_epoch, old_epoch + 1);
+    EXPECT_NE(after.ports[0].area_descriptor.hex, old_hex);
+    EXPECT_GT(provider.publicationEpoch(), old_publication_epoch);
+    // The replaced registration stays registered: a peer that has not
+    // refreshed yet still writes through its import of it.
+    EXPECT_EQ(adapter->liveLocalSegmentCount(), 3U);
+
+    graph = ProbeGraph{};
+    ASSERT_TRUE(provider.shutdown().ok());
+    EXPECT_EQ(provider.retiredAreaCount(), 0U);
+    EXPECT_EQ(adapter->liveLocalSegmentCount(), 0U);
+    EXPECT_TRUE(adapter->closeContext(context).ok());
+    EXPECT_TRUE(adapter->shutdown().ok());
+}
+
 TEST(UbProbeStandaloneProviderTest, RebuildPushesTheNewPublicationEpoch) {
     auto device = fakeDevice();
     device.capabilities.priority_tp_type_masks.fill(0);

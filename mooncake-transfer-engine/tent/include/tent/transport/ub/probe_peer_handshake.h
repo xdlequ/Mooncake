@@ -128,6 +128,11 @@ class HandshakeProbePeerDirectory final : public ProbePeerDirectory {
         ProbeEdgeSupply edge;
         // Descriptor used for the current import; a change forces a re-import.
         std::string descriptor_hex;
+        // Area epoch of the current import. The peer bumps it when it
+        // re-registers its area, and the epoch is part of the published
+        // contract: an epoch change invalidates the cached import even when
+        // the descriptor bytes happen to be identical.
+        uint64_t area_epoch{0};
     };
 
     mutable std::mutex mutex_;
